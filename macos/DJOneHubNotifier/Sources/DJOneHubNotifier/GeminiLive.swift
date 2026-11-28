@@ -22,6 +22,10 @@ protocol VoiceAISession: AnyObject {
     /// Silently injects conversational context (e.g. what the other party just said)
     /// without triggering a spoken response, helping disambiguate accents and slang.
     func addContextNote(_ text: String)
+    /// Toggles "long-sentence cleanup" mode (like Doubao voice input):
+    /// holds back premature cutoffs while true, then organizes & translates the full
+    /// explanation in one smooth turn when released (false).
+    func setLongUtteranceHold(_ active: Bool)
     func close()
 }
 
@@ -30,6 +34,7 @@ extension VoiceAISession {
         appendAudio8k(PCM.down3(pcm))
     }
     func addContextNote(_ text: String) {}
+    func setLongUtteranceHold(_ active: Bool) {}
 }
 
 extension RealtimeVoiceSession: VoiceAISession {}

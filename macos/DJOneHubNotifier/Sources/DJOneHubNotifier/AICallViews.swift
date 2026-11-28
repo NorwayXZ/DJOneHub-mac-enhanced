@@ -331,6 +331,21 @@ struct AICallWorkspaceView: View {
                     .controlSize(.small)
                     .help("点开后直接把你的原声传给客户（例如直接说 Yes/OK 或报英文拼写），再点一次恢复同传")
 
+                    // Doubao-style long-sentence organize & translate toggle
+                    Button {
+                        ai.toggleLongSentenceHold()
+                    } label: {
+                        Label(ai.holdingLongSentence ? "说完·理顺并翻" : "说长句",
+                              systemImage: ai.holdingLongSentence ? "paperplane.fill" : "text.bubble")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ai.holdingLongSentence ? .orange : Color.accentColor.opacity(0.85))
+                    .controlSize(.small)
+                    .help(ai.holdingLongSentence
+                          ? "长句收音中：放心慢慢说完、停顿也不打断，说完点这里先理顺意思再翻给客户"
+                          : "像豆包输入法一样：点一下开始说长段话（不中途切句），说完再点一次先理顺意思再整段翻")
+
                     Button {
                         ai.clearOutboundQueue()
                     } label: {
@@ -566,20 +581,29 @@ struct AICallSettingsCard: View {
                 }
                 row("翻译模式") {
                     Picker("", selection: $aiSettings.translateEngine) {
-                        Text("ChatGPT 真人声 · WebRTC（最自然 · 推荐）").tag("realtime_webrtc")
-                        Text("极速三段接力（听写→意译→超拟真人声）").tag("cascade")
+                        Text("ChatGPT 真人声 · WebRTC（免额外 Key · 最自然）").tag("realtime_webrtc")
+                        Text("Soniox 超准听写 + AI 整理意译 + 真人声（口音/俚语最强）").tag("cascade")
                         Text("OpenAI 同传模型 · WebRTC（边说边翻）").tag("simultaneous_webrtc")
                     }
                     .labelsHidden()
-                    .frame(width: 300)
+                    .frame(width: 340)
                     Spacer()
                 }
 
                 if aiSettings.translateEngine == "realtime_webrtc" {
-                    Text("使用 ChatGPT 旗舰语音模型（gpt-realtime-2.1），走低延迟 WebRTC UDP 通道，人声最像真人、口语翻译最地道，并且把你的麦克风锁死为中文识别（绝不乱认成日语/俄语）。")
+                    Text("使用 ChatGPT 旗舰语音模型（gpt-realtime-2.1），走低延迟 WebRTC UDP 通道，人声最像真人、口语翻译最地道，并且把你的麦克风锁死为中文识别。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 102)
+                    if !aiSettings.sonioxKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("检测到已填 Soniox Key，点此切到「Soniox 超准听写」模式") {
+                            aiSettings.translateEngine = "cascade"
+                            aiSettings.cascadeSTTProvider = "soniox"
+                        }
+                        .font(.caption)
+                        .buttonStyle(.link)
+                        .padding(.leading, 102)
+                    }
                     row("AI 的声音") {
                         Picker("", selection: $aiSettings.voice) {
                             ForEach(voices, id: \.self) { Text($0).tag($0) }
@@ -595,17 +619,38 @@ struct AICallSettingsCard: View {
                         .font(.caption)
                         .padding(.leading, 102)
                 } else if aiSettings.translateEngine == "cascade" {
-                    Text("拆成「极速听写 → 极速口语意译 → 超拟真流式人声」三段接力。不填下面第三方 Key 也能直接用你现有的 OpenAI Key 跑通；配上 Deepgram + Cartesia / ElevenLabs 延迟还能再压低！")
+                    Text("三段接力：先用专职语音识别耳朵（推荐 Soniox stt-rt-v6）把带口音中文和各国口音/俚语外语听准 → 再由 AI 像豆包输入法一样先理顺意思并地道意译 → 最后用真人声流式播报。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 102)
 
                     VStack(alignment: .leading, spacing: 8) {
-                        row("听写 Key") {
-                            SecureField("可选：Deepgram Key（留空则用 OpenAI 锁定语种听写）", text: $aiSettings.deepgramKey)
-                                .textFieldStyle(.roundedBorder)
+                        row("语音识别耳朵") {
+                            Picker("", selection: $aiSettings.cascadeSTTProvider) {
+                                Text("Soniox stt-rt-v6（重口音/俚语最强 · 推荐）").tag("soniox")
+                                Text("Deepgram Nova-3").tag("deepgram")
+                                Text("OpenAI 锁定语种听写（免额外 Key）").tag("openai")
+                            }
+                            .labelsHidden()
+                            .frame(width: 280)
+                            Spacer()
                         }
-                        row("意译模型") {
+                        if aiSettings.cascadeSTTProvider == "soniox" {
+                            row("Soniox Key") {
+                                SecureField("粘贴你的 Soniox API Key（留空则自动用 OpenAI 听写）", text: $aiSettings.sonioxKey)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            Text("Soniox 仅需一个 Key，同时听清你的中文口音 + 客户的各国口音/俚语，并支持通话中「说长句·理顺并翻」与回声抵消。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 102)
+                        } else if aiSettings.cascadeSTTProvider == "deepgram" {
+                            row("Deepgram Key") {
+                                SecureField("粘贴 Deepgram API Key（留空则自动用 OpenAI 听写）", text: $aiSettings.deepgramKey)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                        }
+                        row("整理意译模型") {
                             TextField("gpt-5.4-nano", text: $aiSettings.cascadeMTModel)
                                 .textFieldStyle(.roundedBorder)
                         }
@@ -636,6 +681,9 @@ struct AICallSettingsCard: View {
                                 }
                                 .labelsHidden()
                                 .frame(width: 140)
+                                Text("推荐 cedar 或 marin")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                                 Spacer()
                             }
                         } else if aiSettings.cascadeTTSProvider == "cartesia" {
@@ -661,7 +709,7 @@ struct AICallSettingsCard: View {
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
                 } else {
-                    Text("使用 OpenAI 专职同传模型（gpt-realtime-translate）边说边翻，支持 WebRTC UDP 通道；声音偏直译，追求像真人说话请用「ChatGPT 真人声」或「极速三段接力」。")
+                    Text("使用 OpenAI 专职同传模型（gpt-realtime-translate）边说边翻，支持 WebRTC UDP 通道；声音偏直译，追求像真人说话请用「ChatGPT 真人声」或「Soniox 超准听写」。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 102)
@@ -679,6 +727,10 @@ struct AICallSettingsCard: View {
                     VStack(alignment: .leading, spacing: 8) {
                         row("实时语音模型") {
                             TextField("gpt-realtime-2.1", text: $aiSettings.realtimeModel)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        row("Soniox 模型") {
+                            TextField("stt-rt-v6", text: $aiSettings.sonioxModel)
                                 .textFieldStyle(.roundedBorder)
                         }
                     }

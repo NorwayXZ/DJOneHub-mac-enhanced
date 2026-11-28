@@ -252,6 +252,7 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
     private var closed = false
     private var ready = false
     private var baseInstructions = ""
+    private var initialTurnDetection: [String: Any]?
     private var queuedResponse: [String: Any]?
     private var answerAfterCurrent = false
     private var connectedAt = Date()
@@ -294,6 +295,11 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
             self.codec = opus
             self.connectedAt = Date()
             self.baseInstructions = session["instructions"] as? String ?? ""
+            if let audio = session["audio"] as? [String: Any],
+               let input = audio["input"] as? [String: Any],
+               let td = input["turn_detection"] as? [String: Any] {
+                self.initialTurnDetection = td
+            }
             let task = URLSession.shared.webSocketTask(with: url)
             self.task = task
             task.resume()
@@ -370,6 +376,38 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
                     ],
                 ] as [String: Any],
             ])
+        }
+    }
+
+    func setLongUtteranceHold(_ active: Bool) {
+        guard bridgeMode == .realtime else { return }
+        queue.async { [weak self] in
+            guard let self, !self.closed, self.ready else { return }
+            var td = self.initialTurnDetection ?? [
+                "type": "server_vad",
+                "threshold": 0.5,
+                "prefix_padding_ms": 260,
+                "silence_duration_ms": 400,
+                "interrupt_response": false,
+            ]
+            td["create_response"] = !active
+            self.sendText([
+                "type": "session.update",
+                "session": [
+                    "type": "realtime",
+                    "audio": ["input": ["turn_detection": td]],
+                ] as [String: Any],
+            ])
+            if !active {
+                self.sendText(["type": "input_audio_buffer.commit"])
+                self.sendText([
+                    "type": "response.create",
+                    "response": [
+                        "instructions": self.baseInstructions
+                            + "\n\nRight now: The speaker just finished a longer multi-part explanation. Organize their full intended meaning cleanly (drop fillers, pauses, and self-corrections) and deliver ONE smooth, coherent spoken translation while keeping every number, price, date, and condition exact.",
+                    ] as [String: Any],
+                ])
+            }
         }
     }
 

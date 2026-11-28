@@ -1,14 +1,25 @@
 import Foundation
 
 /// Ultra-fast 3-stage streaming translation pipeline:
-///   1. Streaming STT: Deepgram Nova-3 (if key set) or OpenAI Realtime Transcription
-///      (`gpt-4o-transcribe` with explicit source-language lock so Chinese is never
-///      misheard as Japanese/Russian).
-///   2. Streaming MT: `gpt-5.4-nano` (or custom Groq/Cerebras OpenAI-compatible fast API)
-///      producing casual, idiomatic phone speech clause-by-clause.
+///   1. Streaming STT:
+///      - Soniox `stt-rt-v6` (best for heavy Chinese regional accents, English
+///        multi-accent/slang & telephony audio; supports semantic endpointing,
+///        custom glossary context, `agent_text` echo/context sync, and manual
+///        `finalize` for Doubao-style long-sentence cleanup!)
+///      - Deepgram Nova-3 (optional alternative with domain `keyterm` boost)
+///      - OpenAI Realtime Transcription (`gpt-4o-transcribe`, zero extra key)
+///   2. Streaming Intent Cleanup + Idiomatic MT: `gpt-5.4-nano` (or custom
+///      Groq/Cerebras OpenAI-compatible fast API) organizing accented/rambling
+///      speech into clear intent and translating clause-by-clause.
 ///   3. Streaming Lifelike TTS: Cartesia Sonic, ElevenLabs Flash v2.5, or OpenAI
 ///      `gpt-4o-mini-tts` (24 kHz PCM16 streamed as bytes arrive).
 final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
+    enum STTBackend: String, Sendable {
+        case soniox
+        case deepgram
+        case openai
+    }
+
     struct Config: Sendable {
         var sourceLangName: String       // e.g. "Mandarin Chinese" or "English"
         var sourceLangCode: String?      // e.g. "zh" or "en" (nil = auto)
@@ -16,7 +27,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         var targetLangCode: String       // e.g. "en" or "zh"
         var ownerName: String
         var glossary: String             // custom names, terms, or accent hints
-        var transcriptionPrompt: String  // bias prompt for OpenAI gpt-4o-transcribe
+        var transcriptionPrompt: String  // bias prompt for OpenAI / Soniox context
         var vadPrefixMs: Int
         var vadSilenceMs: Int
         var noiseReduction: String       // "near_field" or "far_field"
@@ -26,7 +37,10 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         var openAIKey: String
         var openAIVoice: String
 
-        // Optional Stage 1: Deepgram Nova-3
+        // Stage 1 STT selection & keys
+        var sttProvider: String          // "soniox" | "deepgram" | "openai"
+        var sonioxKey: String
+        var sonioxModel: String          // default "stt-rt-v6"
         var deepgramKey: String
 
         // Optional Stage 2: Fast MT override (e.g. Groq / Cerebras / gpt-5.4-nano)
@@ -40,6 +54,20 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         var cartesiaVoiceID: String
         var elevenLabsKey: String
         var elevenLabsVoiceID: String
+
+        var resolvedSTT: STTBackend {
+            let hasSoniox = !sonioxKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasDeepgram = !deepgramKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            switch sttProvider {
+            case "soniox" where hasSoniox: return .soniox
+            case "deepgram" where hasDeepgram: return .deepgram
+            case "openai": return .openai
+            default:
+                if hasSoniox { return .soniox }
+                if hasDeepgram { return .deepgram }
+                return .openai
+            }
+        }
     }
 
     var onAudio: ((Data) -> Void)?
@@ -53,18 +81,32 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
     var onError: ((String) -> Void)?
 
     private var config: Config
+    private let sttBackend: STTBackend
     private let queue = DispatchQueue(label: "djonehub.ai.cascade")
     private var sttTask: URLSessionWebSocketTask?
+    private var keepaliveTimer: DispatchSourceTimer?
     private var closed = false
     private var sttReady = false
     private var pending24k = Data()
     private var pending8k = Data()
 
+    // Soniox state
+    private var sonioxFinalBuffer = ""
+    private var sonioxUtteranceActive = false
+    private var sonioxFinalizeFallback: DispatchWorkItem?
+
     // Deepgram accumulator
     private var dgFinalBuffer = ""
     private var dgInterimActive = false
+
     // OpenAI STT accumulator
     private var oaiHeardDelta = ""
+
+    // Doubao-style "hold long sentence -> organize intent -> translate" state
+    private var longHoldActive = false
+    private var longHoldBuffer = ""
+    private var awaitingManualFin = false
+
     // Rolling 4-turn context for natural pronoun/reference translation
     private var recentPairs: [(src: String, dst: String)] = []
     // Recent context from the other party (cross-session sync)
@@ -72,27 +114,28 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
 
     // Strict FIFO serial execution for MT -> TTS so audio never overlaps
     private let pipelineLock = NSLock()
-    private var utteranceQueue: [String] = []
+    private var utteranceQueue: [(text: String, longCleanup: Bool)] = []
     private var pipelineRunning = false
     private var activeTask: Task<Void, Never>?
 
-    /// 40 ms chunks at 24 kHz mono PCM16
-    private static let chunk24k = 1_920
-    /// 40 ms chunks at 8 kHz mono PCM16
+    /// 48 ms chunks at 24 kHz mono PCM16 (exact multiple of 6 bytes for 3:2 -> 16 kHz).
+    private static let chunk24k = 2_304
+    /// 40 ms chunks at 8 kHz mono PCM16.
     private static let chunk8k = 640
 
     init(config: Config) {
         self.config = config
+        self.sttBackend = config.resolvedSTT
         super.init()
     }
 
     func connect() {
         queue.async { [weak self] in
             guard let self, !self.closed else { return }
-            if !self.config.deepgramKey.isEmpty {
-                self.connectDeepgram()
-            } else {
-                self.connectOpenAISTT()
+            switch self.sttBackend {
+            case .soniox: self.connectSoniox()
+            case .deepgram: self.connectDeepgram()
+            case .openai: self.connectOpenAISTT()
             }
         }
     }
@@ -111,9 +154,14 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             guard let self, !self.closed, self.sttReady else { return }
             self.pending8k.append(pcm)
             guard self.pending8k.count >= Self.chunk8k else { return }
-            let pcm24 = PCM.up3(self.pending8k)
+            let raw8 = self.pending8k
             self.pending8k.removeAll(keepingCapacity: true)
-            self.sendSTTAudio24k(pcm24)
+            if self.sttBackend == .soniox {
+                // Soniox native 16 kHz PCM16: exact 2x upsample from 8 kHz phone audio.
+                self.sttTask?.send(.data(GeminiLiveSession.up2(raw8))) { _ in }
+            } else {
+                self.sendSTTAudio24k(PCM.up3(raw8))
+            }
         }
     }
 
@@ -124,7 +172,12 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             guard self.pending24k.count >= Self.chunk24k else { return }
             let chunk = self.pending24k
             self.pending24k.removeAll(keepingCapacity: true)
-            self.sendSTTAudio24k(chunk)
+            if self.sttBackend == .soniox {
+                // Soniox native 16 kHz PCM16: clean 3:2 downsample from 24 kHz mic audio.
+                self.sttTask?.send(.data(GeminiLiveSession.down24to16(chunk))) { _ in }
+            } else {
+                self.sendSTTAudio24k(chunk)
+            }
         }
     }
 
@@ -138,6 +191,58 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             guard let self, !self.closed else { return }
             self.otherPartyContext.append(trimmed)
             if self.otherPartyContext.count > 4 { self.otherPartyContext.removeFirst() }
+            // Soniox stt-rt-v6 supports live `agent_text` input for both conversational
+            // context disambiguation AND acoustic echo cancellation.
+            if self.sttBackend == .soniox, self.sttReady, self.sonioxSupportsAgentText {
+                let spoken = Self.extractSpokenFromContextNote(trimmed)
+                if !spoken.isEmpty {
+                    self.sendSTTJSON([
+                        "type": "agent_text",
+                        "text": spoken,
+                        "end_of_segment": true,
+                    ])
+                }
+            }
+        }
+    }
+
+    func setLongUtteranceHold(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            if active {
+                self.sonioxFinalizeFallback?.cancel()
+                self.sonioxFinalizeFallback = nil
+                self.awaitingManualFin = false
+                self.longHoldActive = true
+                // Keep anything already in-flight so no opening words are lost.
+                if !self.sonioxFinalBuffer.isEmpty {
+                    self.longHoldBuffer = Self.joinSegments(self.longHoldBuffer, self.sonioxFinalBuffer)
+                    self.sonioxFinalBuffer = ""
+                }
+                if !self.dgFinalBuffer.isEmpty {
+                    self.longHoldBuffer = Self.joinSegments(self.longHoldBuffer, self.dgFinalBuffer)
+                    self.dgFinalBuffer = ""
+                }
+                AICallLog.write("\(self.tag) cascade: long-sentence hold ON")
+            } else {
+                self.longHoldActive = false
+                AICallLog.write("\(self.tag) cascade: long-sentence hold OFF -> finalizing")
+                if self.sttBackend == .soniox && self.sttReady {
+                    self.awaitingManualFin = true
+                    self.sendSTTJSON(["type": "finalize"])
+                    let fallback = DispatchWorkItem { [weak self] in
+                        guard let self, !self.closed, self.awaitingManualFin else { return }
+                        self.awaitingManualFin = false
+                        self.flushLongHoldBuffer()
+                    }
+                    self.sonioxFinalizeFallback = fallback
+                    self.queue.asyncAfter(deadline: .now() + 0.85, execute: fallback)
+                } else {
+                    self.queue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        self?.flushLongHoldBuffer()
+                    }
+                }
+            }
         }
     }
 
@@ -146,6 +251,13 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             guard let self, !self.closed else { return }
             self.closed = true
             self.sttReady = false
+            self.keepaliveTimer?.cancel()
+            self.keepaliveTimer = nil
+            self.sonioxFinalizeFallback?.cancel()
+            self.sonioxFinalizeFallback = nil
+            if self.sttBackend == .soniox {
+                self.sttTask?.send(.data(Data())) { _ in }
+            }
             self.sttTask?.cancel(with: .normalClosure, reason: nil)
             self.sttTask = nil
         }
@@ -156,9 +268,220 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         pipelineLock.unlock()
     }
 
-    // MARK: - Stage 1A: Deepgram Nova-3 Streaming STT
+    // MARK: - Stage 1A: Soniox Real-Time STT (`stt-rt-v6`)
 
-    private var usesDeepgram: Bool { !config.deepgramKey.isEmpty }
+    private var sonioxSupportsAgentText: Bool {
+        let m = config.sonioxModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return m.isEmpty || m.contains("v6") || m.contains("v7")
+    }
+
+    static func parseGlossaryTerms(_ glossary: String, ownerName: String = "") -> [String] {
+        var terms: [String] = []
+        let owner = ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !owner.isEmpty { terms.append(owner) }
+        let separators = CharacterSet(charactersIn: ",，、;；\n")
+        for part in glossary.components(separatedBy: separators) {
+            let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.count >= 2 && !terms.contains(clean) {
+                terms.append(clean)
+            }
+        }
+        return Array(terms.prefix(50))
+    }
+
+    static func buildSonioxStartConfig(
+        model: String,
+        sourceLangCode: String?,
+        ownerName: String,
+        glossary: String,
+        transcriptionPrompt: String,
+        vadSilenceMs: Int
+    ) -> [String: Any] {
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "stt-rt-v6"
+            : model.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Soniox max_endpoint_delay_ms valid range: 500..3000 ms (semantic endpointing
+        // usually fires earlier around 260-400 ms once intonation completes).
+        let maxDelay = max(500, min(3000, vadSilenceMs <= 300 ? 500 : (vadSilenceMs <= 450 ? 750 : 1200)))
+        var cfg: [String: Any] = [
+            "model": resolvedModel,
+            "audio_format": "pcm_s16le",
+            "sample_rate": 16_000,
+            "num_channels": 1,
+            "enable_endpoint_detection": true,
+            "max_endpoint_delay_ms": maxDelay,
+        ]
+        let lowerModel = resolvedModel.lowercased()
+        if lowerModel.contains("v6") || lowerModel.contains("v7") {
+            cfg["enable_agent_text_input"] = true
+        }
+        if let code = sourceLangCode, !code.isEmpty {
+            cfg["language_hints"] = [code]
+            cfg["language_hints_strict"] = true
+        }
+        var ctx: [String: Any] = [
+            "general": [
+                ["key": "domain", "value": "International business phone call"],
+                ["key": "audio_source", "value": sourceLangCode == "zh" ? "Wideband microphone" : "8 kHz cellular telephone"],
+            ],
+        ]
+        let terms = parseGlossaryTerms(glossary, ownerName: ownerName)
+        if !terms.isEmpty { ctx["terms"] = terms }
+        let promptClean = transcriptionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !promptClean.isEmpty { ctx["text"] = promptClean }
+        cfg["context"] = ctx
+        return cfg
+    }
+
+    private func connectSoniox() {
+        guard let url = URL(string: "wss://stt-rt.soniox.com/transcribe-websocket") else {
+            onError?("Soniox 地址无效")
+            return
+        }
+        var req = URLRequest(url: url)
+        let cleanKey = config.sonioxKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        let task = URLSession.shared.webSocketTask(with: req)
+        sttTask = task
+        task.resume()
+
+        let startCfg = Self.buildSonioxStartConfig(
+            model: config.sonioxModel,
+            sourceLangCode: config.sourceLangCode,
+            ownerName: config.ownerName,
+            glossary: config.glossary,
+            transcriptionPrompt: config.transcriptionPrompt,
+            vadSilenceMs: config.vadSilenceMs
+        )
+        sendSTTJSON(startCfg)
+        sttReady = true
+        startSonioxKeepalive()
+        let modelName = (startCfg["model"] as? String) ?? "stt-rt-v6"
+        AICallLog.write("\(tag) cascade: Soniox connected (model=\(modelName) lang=\(config.sourceLangCode ?? "auto"))")
+        receiveSTT()
+    }
+
+    private func startSonioxKeepalive() {
+        keepaliveTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 10, repeating: 10)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.closed, self.sttReady else { return }
+            self.sendSTTJSON(["type": "keepalive"])
+        }
+        timer.resume()
+        keepaliveTimer = timer
+    }
+
+    private func handleSonioxEvent(_ event: [String: Any]) {
+        if let errMsg = event["error_message"] as? String, !errMsg.isEmpty {
+            let code = (event["error_code"] as? Int).map { " (\($0))" } ?? ""
+            AICallLog.write("\(tag) soniox error\(code): \(errMsg)")
+            closed = true
+            onError?("Soniox 识别出错\(code)：\(errMsg)")
+            return
+        }
+        guard let tokens = event["tokens"] as? [[String: Any]], !tokens.isEmpty else { return }
+        var sawEnd = false
+        var sawFin = false
+        for tok in tokens {
+            let text = (tok["text"] as? String) ?? ""
+            let isFinal = (tok["is_final"] as? Bool) == true
+            if text == "<end>" {
+                sawEnd = true
+                continue
+            }
+            if text == "<fin>" {
+                sawFin = true
+                continue
+            }
+            guard !text.isEmpty else { continue }
+            if !sonioxUtteranceActive && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sonioxUtteranceActive = true
+                onSpeechStarted?()
+            }
+            if isFinal {
+                sonioxFinalBuffer += text
+                onHeardDelta?(text)
+            }
+        }
+        if sawFin {
+            sonioxFinalizeFallback?.cancel()
+            sonioxFinalizeFallback = nil
+            awaitingManualFin = false
+            flushLongHoldBuffer()
+        } else if sawEnd {
+            if longHoldActive {
+                let piece = sonioxFinalBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                sonioxFinalBuffer = ""
+                if !piece.isEmpty {
+                    longHoldBuffer = Self.joinSegments(longHoldBuffer, piece)
+                }
+            } else {
+                commitSonioxUtterance()
+            }
+        }
+    }
+
+    private func commitSonioxUtterance() {
+        let phrase = sonioxFinalBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        sonioxFinalBuffer = ""
+        sonioxUtteranceActive = false
+        guard !phrase.isEmpty else { return }
+        onSpeechStopped?()
+        onHeard?(phrase)
+        enqueueUtterance(phrase, longCleanup: false)
+    }
+
+    private func flushLongHoldBuffer() {
+        let trailing = sttBackend == .soniox ? sonioxFinalBuffer : (sttBackend == .deepgram ? dgFinalBuffer : oaiHeardDelta)
+        sonioxFinalBuffer = ""
+        dgFinalBuffer = ""
+        oaiHeardDelta = ""
+        sonioxUtteranceActive = false
+        dgInterimActive = false
+        let combined = Self.joinSegments(longHoldBuffer, trailing).trimmingCharacters(in: .whitespacesAndNewlines)
+        longHoldBuffer = ""
+        guard !combined.isEmpty else { return }
+        onSpeechStopped?()
+        onHeard?(combined)
+        enqueueUtterance(combined, longCleanup: true)
+    }
+
+    /// Live validation of the user's Soniox API key and model availability.
+    static func testSonioxConnection(key: String, model: String) async -> TranslateStreamSession.TestOutcome {
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { return .fail("还没填 Soniox API Key") }
+        guard let url = URL(string: "https://api.soniox.com/v1/models") else { return .fail("Soniox 地址无效") }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        let t0 = Date()
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            guard code == 200 else {
+                if code == 401 || code == 403 { return .fail("Soniox API Key 无效或未开通（HTTP \(code)）") }
+                return .fail("Soniox 接口返回 HTTP \(code)")
+            }
+            let wanted = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "stt-rt-v6" : model
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let models = json["models"] as? [[String: Any]] {
+                let ids = models.compactMap { $0["id"] as? String }
+                if !ids.isEmpty && !ids.contains(wanted) {
+                    let rtModels = ids.filter { $0.contains("stt-rt") }
+                    let hint = rtModels.isEmpty ? "" : "（可用实时模型：\(rtModels.prefix(3).joined(separator: ", "))）"
+                    return .fail("Key 有效，但未找到模型 \(wanted)\(hint)")
+                }
+            }
+            return .ok(ms)
+        } catch {
+            return .fail("连不上 Soniox：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Stage 1B: Deepgram Nova-3 Streaming STT
 
     private func connectDeepgram() {
         let dgLang: String
@@ -180,14 +503,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             URLQueryItem(name: "endpointing", value: String(max(240, config.vadSilenceMs))),
             URLQueryItem(name: "utterance_end_ms", value: String(max(750, config.vadSilenceMs + 450))),
         ]
-        // Deepgram Nova-3 domain keyterms boost recognition of names/jargon/accents.
-        let separators = CharacterSet(charactersIn: ",，、;；\n")
-        let keyterms = config.glossary
-            .components(separatedBy: separators)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.count >= 2 }
-            .prefix(15)
-        for term in keyterms {
+        for term in Self.parseGlossaryTerms(config.glossary, ownerName: config.ownerName).prefix(15) {
             items.append(URLQueryItem(name: "keyterm", value: term))
         }
         comps.queryItems = items
@@ -202,7 +518,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         receiveSTT()
     }
 
-    // MARK: - Stage 1B: OpenAI Realtime Transcription (zero extra key)
+    // MARK: - Stage 1C: OpenAI Realtime Transcription (zero extra key)
 
     private func connectOpenAISTT() {
         let wsBase = config.openAIBase
@@ -255,7 +571,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
     }
 
     private func sendSTTAudio24k(_ pcm24: Data) {
-        if usesDeepgram {
+        if sttBackend == .deepgram {
             sttTask?.send(.data(pcm24)) { _ in }
         } else {
             sendSTTJSON(["type": "input_audio_buffer.append", "audio": pcm24.base64EncodedString()])
@@ -278,7 +594,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             switch res {
             case .failure(let err):
                 self.closed = true
-                AICallLog.write("\(self.tag) cascade stt closed: \(err.localizedDescription)")
+                AICallLog.write("\(self.tag) cascade stt(\(self.sttBackend.rawValue)) closed: \(err.localizedDescription)")
                 self.onError?("听写连接失败：\(err.localizedDescription)")
             case .success(let msg):
                 let txt: String?
@@ -295,10 +611,14 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
 
     private func handleSTTMessage(_ text: String) {
         guard let data = text.data(using: .utf8),
-              let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let type = event["type"] as? String else { return }
+              let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
 
-        if usesDeepgram {
+        if sttBackend == .soniox {
+            handleSonioxEvent(event)
+            return
+        }
+        guard let type = event["type"] as? String else { return }
+        if sttBackend == .deepgram {
             handleDeepgramEvent(type, event: event)
         } else {
             handleOpenAISTTEvent(type, event: event)
@@ -320,7 +640,8 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
                     onSpeechStarted?()
                 }
                 if isFinal {
-                    dgFinalBuffer = dgFinalBuffer.isEmpty ? transcript : (dgFinalBuffer + " " + transcript)
+                    dgFinalBuffer = Self.joinSegments(dgFinalBuffer, transcript)
+                    onHeardDelta?(transcript)
                 }
             }
             if speechFinal {
@@ -338,9 +659,13 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         dgFinalBuffer = ""
         dgInterimActive = false
         guard !phrase.isEmpty else { return }
+        if longHoldActive {
+            longHoldBuffer = Self.joinSegments(longHoldBuffer, phrase)
+            return
+        }
         onSpeechStopped?()
         onHeard?(phrase)
-        enqueueUtterance(phrase)
+        enqueueUtterance(phrase, longCleanup: false)
     }
 
     private func handleOpenAISTTEvent(_ type: String, event: [String: Any]) {
@@ -368,8 +693,12 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             oaiHeardDelta = ""
             guard !t.isEmpty else { return }
+            if longHoldActive {
+                longHoldBuffer = Self.joinSegments(longHoldBuffer, t)
+                return
+            }
             onHeard?(t)
-            enqueueUtterance(t)
+            enqueueUtterance(t, longCleanup: false)
         case "error":
             let err = event["error"] as? [String: Any]
             let msg = (err?["message"] as? String) ?? "听写出错"
@@ -379,11 +708,11 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         }
     }
 
-    // MARK: - Stage 2 (Streaming MT) + Stage 3 (Streaming Lifelike TTS)
+    // MARK: - Stage 2 (Intent Cleanup + Streaming MT) + Stage 3 (Streaming Lifelike TTS)
 
-    private func enqueueUtterance(_ text: String) {
+    private func enqueueUtterance(_ text: String, longCleanup: Bool) {
         pipelineLock.lock()
-        utteranceQueue.append(text)
+        utteranceQueue.append((text: text, longCleanup: longCleanup))
         let shouldStart = !pipelineRunning
         if shouldStart { pipelineRunning = true }
         pipelineLock.unlock()
@@ -393,7 +722,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         }
     }
 
-    private func popNextUtterance() -> String? {
+    private func popNextUtterance() -> (text: String, longCleanup: Bool)? {
         pipelineLock.lock()
         defer { pipelineLock.unlock() }
         if utteranceQueue.isEmpty {
@@ -405,12 +734,12 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
 
     private func drainUtterances() async {
         while !Task.isCancelled {
-            guard let src = popNextUtterance() else { return }
-            await translateAndSpeak(src)
+            guard let item = popNextUtterance() else { return }
+            await translateAndSpeak(item.text, longCleanup: item.longCleanup)
         }
     }
 
-    private func translateAndSpeak(_ sourceText: String) async {
+    private func translateAndSpeak(_ sourceText: String, longCleanup: Bool) async {
         let (cfg, contextPairs, crossContext) = queue.sync {
             (self.config, self.recentPairs, self.otherPartyContext)
         }
@@ -429,12 +758,15 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
                 + crossContext.joined(separator: "\n")
         let isToChinese = cfg.targetLangCode == "zh"
         let accentRule = isToChinese
-            ? "- The caller is on a phone line and may have a strong regional or non-native accent, slang, idioms, or ASR typos. Translate the TRUE intended meaning and slang sense into natural spoken Simplified Chinese (never literal word-for-word). If a critical number/name/word is clearly garbled and impossible to tell, translate the clear part and briefly note \"（刚才有个词没太听清）\" instead of inventing a wrong meaning."
-            : "- The transcript comes from casual accented Mandarin speech and may contain phonetic/homophone ASR typos (e.g. mixed z/zh, c/ch, s/sh, n/l, f/h, in/ing). Use pronunciation similarity and the conversation context to recover the speaker's TRUE intent before translating into natural, idiomatic spoken \(cfg.targetLangName)."
+            ? "- The caller is on a phone line and may have a strong regional or non-native accent, slang, idioms, or slight ASR typos. Translate the TRUE intended meaning and slang sense into natural spoken Simplified Chinese (never literal word-for-word). If a critical number/name/word is clearly garbled and impossible to tell, translate the clear part and briefly note \"（刚才有个词没太听清）\" instead of inventing a wrong meaning."
+            : "- The transcript comes from casual spoken Mandarin (possibly accented or containing minor ASR homophone typos like mixed z/zh, c/ch, s/sh, n/l, f/h, in/ing). First mentally organize what the speaker REALLY means (like smart voice-dictation cleanup: resolve fillers, hesitations, repetitions, self-corrections, and phonetic slips using context), then express that clear intent in smooth, idiomatic, natural spoken \(cfg.targetLangName)."
+        let longCleanupNote = longCleanup
+            ? "\n- LONG EXPLANATION MODE: The speaker just spoke a longer multi-part thought across pauses. Organize all their points cleanly into ONE coherent, well-paced, natural spoken \(cfg.targetLangName) message — drop all false starts and repetitions, and keep EVERY number, price, quantity, date, and condition 100% exact."
+            : ""
         let systemPrompt = """
         You are a warm, natural, native-level phone interpreter translating \(cfg.sourceLangName) into spoken \(cfg.targetLangName).\(ownerHint)\(glossaryHint)\(crossBlock)
         Rules:
-        \(accentRule)
+        \(accentRule)\(longCleanupNote)
         - Sound like a real person talking casually and politely on a phone call — NEVER translate stiffly word-for-word.
         - Drop filler words ("这个", "那个", "嗯") and self-corrections; convey the real intent smoothly.
         - Keep every number, price, date, time, address, and person/company name 100% exact.
@@ -562,7 +894,6 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
 
     private func streamCartesiaTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
         guard let url = URL(string: "https://api.cartesia.ai/tts/bytes") else { return }
-        // Default Cartesia warm conversational voice if user left Voice ID blank
         let voiceID = cfg.cartesiaVoiceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "a0e99841-438c-4a64-b679-ae501e7d6091"
             : cfg.cartesiaVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -587,7 +918,6 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
     }
 
     private func streamElevenLabsTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
-        // Default ElevenLabs natural voice ("Rachel" / "Adam") if user left Voice ID blank
         let voiceID = cfg.elevenLabsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "21m00Tcm4TlvDq8ikWAM"
             : cfg.elevenLabsVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -652,5 +982,27 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         } catch {
             AICallLog.write("\(tag) cascade TTS(\(provider)) error: \(error.localizedDescription)")
         }
+    }
+
+    // MARK: - Helpers
+
+    private static func joinSegments(_ a: String, _ b: String) -> String {
+        let left = a.trimmingCharacters(in: .whitespacesAndNewlines)
+        let right = b.trimmingCharacters(in: .whitespacesAndNewlines)
+        if left.isEmpty { return right }
+        if right.isEmpty { return left }
+        // Add space between Latin segments; keep Chinese compact.
+        if let last = left.unicodeScalars.last, let first = right.unicodeScalars.first,
+           last.isASCII && first.isASCII {
+            return left + " " + right
+        }
+        return left + " " + right
+    }
+
+    private static func extractSpokenFromContextNote(_ note: String) -> String {
+        if let range = note.range(of: ": ") {
+            return String(note[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return note.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

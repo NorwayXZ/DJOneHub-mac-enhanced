@@ -116,6 +116,21 @@ enum SelfTest {
         )
         let cfgJSON = try! String(data: JSONSerialization.data(withJSONObject: rtcCfg), encoding: .utf8)!
         precondition(cfgJSON.contains("\"threshold\":0.5") && !cfgJSON.contains("0.520000"))
+        // Verify Soniox stt-rt-v6 config serialization & glossary term parsing
+        let sonioxCfg = FastCascadeSession.buildSonioxStartConfig(
+            model: "stt-rt-v6",
+            sourceLangCode: "zh",
+            ownerName: "Wei",
+            glossary: "发货、报关, Roy",
+            transcriptionPrompt: zhPrompt,
+            vadSilenceMs: 400
+        )
+        precondition((sonioxCfg["model"] as? String) == "stt-rt-v6")
+        precondition((sonioxCfg["sample_rate"] as? Int) == 16_000)
+        precondition((sonioxCfg["enable_agent_text_input"] as? Bool) == true)
+        precondition((sonioxCfg["language_hints_strict"] as? Bool) == true)
+        let sonioxTerms = (sonioxCfg["context"] as? [String: Any])?["terms"] as? [String] ?? []
+        precondition(sonioxTerms == ["Wei", "发货", "报关", "Roy"])
         print("DJOneHubNotifier self-test passed")
     }
 }

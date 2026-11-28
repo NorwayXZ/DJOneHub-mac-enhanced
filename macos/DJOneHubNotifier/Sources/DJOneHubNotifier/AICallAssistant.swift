@@ -26,6 +26,10 @@ final class AICallSettings: ObservableObject {
     @AppStorage("ai.useWebRTC") var useWebRTC = true
 
     // Fast Cascade optional extra keys (stored in 0600 private files under Application Support)
+    /// "soniox" | "deepgram" | "openai"
+    @AppStorage("ai.cascadeSTTProvider") var cascadeSTTProvider = "soniox"
+    @Published var sonioxKey: String { didSet { KeyFile.write(sonioxKey, name: "ai-soniox.key") } }
+    @AppStorage("ai.sonioxModel") var sonioxModel = "stt-rt-v6"
     @Published var deepgramKey: String { didSet { KeyFile.write(deepgramKey, name: "ai-deepgram.key") } }
     @AppStorage("ai.cascadeMTBaseURL") var cascadeMTBaseURL = ""
     @Published var cascadeMTKey: String { didSet { KeyFile.write(cascadeMTKey, name: "ai-cascade-mt.key") } }
@@ -80,6 +84,7 @@ final class AICallSettings: ObservableObject {
 
     private init() {
         geminiKey = KeyFile.read("ai-gemini.key") ?? ""
+        sonioxKey = KeyFile.read("ai-soniox.key") ?? ""
         deepgramKey = KeyFile.read("ai-deepgram.key") ?? ""
         cascadeMTKey = KeyFile.read("ai-cascade-mt.key") ?? ""
         cartesiaKey = KeyFile.read("ai-cartesia.key") ?? ""
@@ -472,6 +477,44 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
         }
     }
 
+    func setLongUtteranceHold(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self, !self.closed, self.ready else { return }
+            var td: [String: Any]
+            if let audio = self.sessionConfig["audio"] as? [String: Any],
+               let input = audio["input"] as? [String: Any],
+               let existing = input["turn_detection"] as? [String: Any] {
+                td = existing
+            } else {
+                td = [
+                    "type": "server_vad",
+                    "threshold": 0.5,
+                    "prefix_padding_ms": 260,
+                    "silence_duration_ms": 400,
+                    "interrupt_response": false,
+                ]
+            }
+            td["create_response"] = !active
+            self.send([
+                "type": "session.update",
+                "session": [
+                    "type": "realtime",
+                    "audio": ["input": ["turn_detection": td]],
+                ] as [String: Any],
+            ])
+            if !active {
+                self.send(["type": "input_audio_buffer.commit"])
+                self.send([
+                    "type": "response.create",
+                    "response": [
+                        "instructions": self.baseInstructions
+                            + "\n\nRight now: The speaker just finished a longer multi-part explanation. Organize their full intended meaning cleanly (drop fillers, pauses, and self-corrections) and deliver ONE smooth, coherent spoken translation while keeping every number, price, date, and condition exact.",
+                    ] as [String: Any],
+                ])
+            }
+        }
+    }
+
     func requestResponse(_ extra: String? = nil) {
         var response: [String: Any] = [:]
         if let extra { response["instructions"] = baseInstructions + "\n\nRight now: " + extra }
@@ -694,6 +737,7 @@ final class AICallAssistant: ObservableObject {
     @Published private(set) var previousCall: AICallRecord?
     @Published private(set) var lastError: String?
     @Published private(set) var directMicPassthrough = false
+    @Published private(set) var holdingLongSentence = false
     @Published private(set) var activeEngineBadge = ""
     @Published var autoLanguage: Bool = AICallSettings.shared.autoDetectLanguage {
         didSet { AICallSettings.shared.autoDetectLanguage = autoLanguage }
@@ -896,6 +940,9 @@ final class AICallAssistant: ObservableObject {
                 openAIBase: settings.trimmedBase,
                 openAIKey: settings.apiKey,
                 openAIVoice: settings.voice,
+                sttProvider: settings.cascadeSTTProvider,
+                sonioxKey: settings.sonioxKey,
+                sonioxModel: settings.sonioxModel,
                 deepgramKey: settings.deepgramKey,
                 mtBaseURL: settings.cascadeMTBaseURL,
                 mtKey: settings.cascadeMTKey,
@@ -920,6 +967,9 @@ final class AICallAssistant: ObservableObject {
                 openAIBase: settings.trimmedBase,
                 openAIKey: settings.apiKey,
                 openAIVoice: settings.voice,
+                sttProvider: settings.cascadeSTTProvider,
+                sonioxKey: settings.sonioxKey,
+                sonioxModel: settings.sonioxModel,
                 deepgramKey: settings.deepgramKey,
                 mtBaseURL: settings.cascadeMTBaseURL,
                 mtKey: settings.cascadeMTKey,
@@ -934,13 +984,18 @@ final class AICallAssistant: ObservableObject {
             let outbound = FastCascadeSession(config: outCfg)
             inbound.tag = "in"
             outbound.tag = "out"
-            let sttTag = settings.deepgramKey.isEmpty ? "OpenAI听写" : "Deepgram"
+            let sttTag: String
+            switch outCfg.resolvedSTT {
+            case .soniox: sttTag = "Soniox"
+            case .deepgram: sttTag = "Deepgram"
+            case .openai: sttTag = "OpenAI听写"
+            }
             let ttsTag = settings.cascadeTTSProvider == "cartesia" && !settings.cartesiaKey.isEmpty ? "Cartesia"
                 : settings.cascadeTTSProvider == "elevenlabs" && !settings.elevenLabsKey.isEmpty ? "ElevenLabs"
                 : "OpenAI真人声"
             let pair = InterpreterPair(inbound: inbound, outbound: outbound, language: lang, callID: callID,
                                        engineKey: engine, usesContinuousStream: false,
-                                       label: "极速三段接力 · \(sttTag)→\(ttsTag)")
+                                       label: "超准听写接力 · \(sttTag)→\(ttsTag)")
             attachWarmError(pair)
             inbound.connect()
             outbound.connect()
@@ -1245,6 +1300,19 @@ final class AICallAssistant: ObservableObject {
     func clearOutboundQueue() {
         audio?.clearAssistantUplink()
         add(.note, "已跳过待播出的外语队列")
+    }
+
+    /// Doubao-style long-sentence mode: click once to speak freely across pauses
+    /// without being cut off, then click again to organize intent & translate smoothly.
+    func toggleLongSentenceHold() {
+        guard mode == .translate else { return }
+        holdingLongSentence.toggle()
+        outboundSession?.setLongUtteranceHold(holdingLongSentence)
+        if holdingLongSentence {
+            setPhase("长句收音中 · 放心说完再点「理顺并翻」")
+        } else {
+            setPhase("正在理顺意思并翻成\(language.name)…")
+        }
     }
 
     private func setPhase(_ text: String) {
@@ -1743,6 +1811,7 @@ final class AICallAssistant: ObservableObject {
         audio?.onAssistantBacklogDropped = nil
         audio?.setDirectMicPassthrough(false)
         directMicPassthrough = false
+        holdingLongSentence = false
         for key in Array(drafts.keys) { closeDraft(key) }
         inboundAwaitingChinese.removeAll()
         outboundAwaitingTranslation.removeAll()
@@ -2018,18 +2087,37 @@ final class AICallAssistant: ObservableObject {
         guard s.isConfigured else { return "还没填 API Key" }
 
         if s.translateEngine == "cascade" {
-            let sttName = s.deepgramKey.isEmpty ? "OpenAI 锁定语种听写" : "Deepgram Nova-3"
+            let hasSoniox = !s.sonioxKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasDeepgram = !s.deepgramKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let usingSoniox = (s.cascadeSTTProvider == "soniox" && hasSoniox)
+                || (s.cascadeSTTProvider != "deepgram" && s.cascadeSTTProvider != "openai" && hasSoniox)
+            let usingDeepgram = !usingSoniox && (s.cascadeSTTProvider == "deepgram" && hasDeepgram)
+
+            var sttLabel = "OpenAI 锁定语种听写"
+            if usingSoniox {
+                let sonioxCheck = await FastCascadeSession.testSonioxConnection(key: s.sonioxKey, model: s.sonioxModel)
+                switch sonioxCheck {
+                case .ok(let ms):
+                    let m = s.sonioxModel.isEmpty ? "stt-rt-v6" : s.sonioxModel
+                    sttLabel = "Soniox \(m)（\(ms) ms）"
+                case .fail(let err):
+                    return err
+                }
+            } else if usingDeepgram {
+                sttLabel = "Deepgram Nova-3"
+            }
+
             let ttsName = s.cascadeTTSProvider == "cartesia" && !s.cartesiaKey.isEmpty ? "Cartesia Sonic"
                 : s.cascadeTTSProvider == "elevenlabs" && !s.elevenLabsKey.isEmpty ? "ElevenLabs Flash"
-                : "OpenAI gpt-4o-mini-tts"
+                : "OpenAI 真人声"
             let mtModel = s.cascadeMTModel.isEmpty ? "gpt-5.4-nano" : s.cascadeMTModel
             do {
                 let t0 = Date()
                 _ = try await chat("Reply OK")
                 let ms = Int(Date().timeIntervalSince(t0) * 1000)
-                return "极速三段接力就绪（\(sttName) → \(mtModel) → \(ttsName)，延迟测试 \(ms) ms）"
+                return "超准听写接力就绪（\(sttLabel) → \(mtModel) 整理意译 → \(ttsName)，意译 \(ms) ms）"
             } catch {
-                return "连不上翻译接口：\(error.localizedDescription)"
+                return "Soniox 正常，但连不上意译接口：\(error.localizedDescription)"
             }
         }
 
