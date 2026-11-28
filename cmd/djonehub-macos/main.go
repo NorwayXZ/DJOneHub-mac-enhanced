@@ -52,7 +52,7 @@ func webAppHandler() http.Handler {
 	})
 }
 
-const appVersion = "1.3.0-proxy-preview.96"
+const appVersion = "1.3.0-proxy-preview.97"
 
 type receivedSMS struct {
 	Sender    string    `json:"sender"`

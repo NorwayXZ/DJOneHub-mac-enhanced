@@ -19,6 +19,9 @@ protocol VoiceAISession: AnyObject {
     func appendAudio24k(_ pcm: Data)
     func requestResponse(_ extra: String?)
     func updateInstructions(_ text: String)
+    /// Silently injects conversational context (e.g. what the other party just said)
+    /// without triggering a spoken response, helping disambiguate accents and slang.
+    func addContextNote(_ text: String)
     func close()
 }
 
@@ -26,6 +29,7 @@ extension VoiceAISession {
     func appendAudio24k(_ pcm: Data) {
         appendAudio8k(PCM.down3(pcm))
     }
+    func addContextNote(_ text: String) {}
 }
 
 extension RealtimeVoiceSession: VoiceAISession {}

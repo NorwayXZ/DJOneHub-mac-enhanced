@@ -44,12 +44,15 @@ struct VoiceCaptureConditioner {
     }
 }
 
-/// Lightweight 80 Hz high-pass filter for the wideband 24 kHz AI path:
-/// removes DC offset and desk rumble without cutting speech clarity above 3.4 kHz.
+/// Lightweight 80 Hz high-pass + 10.5 kHz anti-aliasing filter for the wideband
+/// 24 kHz AI path: removes DC offset/desk rumble and prevents above-Nyquist
+/// aliasing when downsampling 48 kHz mic audio to 24 kHz while preserving crisp
+/// speech consonants (s/sh/ch/z/zh/f/th) for accurate accent recognition.
 struct WidebandHighPassFilter {
     private(set) var sampleRate = 0.0
     private var previousInput: Float = 0
     private var highPassOutput: Float = 0
+    private var lowPassOutput: Float = 0
 
     mutating func process(_ samples: [Float], sampleRate: Double) -> [Float] {
         guard sampleRate > 0, !samples.isEmpty else { return [] }
@@ -59,12 +62,19 @@ struct WidebandHighPassFilter {
         let timeStep = 1.0 / sampleRate
         let highPassRC = 1.0 / (2.0 * Double.pi * 80.0)
         let alpha = Float(highPassRC / (highPassRC + timeStep))
+        let needsLowPass = sampleRate > 25_000.0
+        let lpAlpha = needsLowPass ? Float(1.0 - exp(-2.0 * Double.pi * 10_500.0 / sampleRate)) : 1.0
         var output = [Float]()
         output.reserveCapacity(samples.count)
         for sample in samples {
             highPassOutput = alpha * (highPassOutput + sample - previousInput)
             previousInput = sample
-            output.append(max(-1, min(1, highPassOutput)))
+            if needsLowPass {
+                lowPassOutput += lpAlpha * (highPassOutput - lowPassOutput)
+                output.append(max(-1, min(1, lowPassOutput)))
+            } else {
+                output.append(max(-1, min(1, highPassOutput)))
+            }
         }
         return output
     }
@@ -73,5 +83,6 @@ struct WidebandHighPassFilter {
         self.sampleRate = sampleRate
         previousInput = 0
         highPassOutput = 0
+        lowPassOutput = 0
     }
 }

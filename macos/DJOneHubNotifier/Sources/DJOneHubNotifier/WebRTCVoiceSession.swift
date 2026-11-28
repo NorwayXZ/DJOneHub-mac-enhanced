@@ -47,7 +47,7 @@ final class NativeOpusCodec {
             if let dec { AudioConverterDispose(dec) }
             return nil
         }
-        var bitrate: UInt32 = 32_000
+        var bitrate: UInt32 = 48_000
         _ = AudioConverterSetProperty(enc, kAudioConverterEncodeBitRate,
                                       UInt32(MemoryLayout<UInt32>.size), &bitrate)
         self.encoder = enc
@@ -89,50 +89,45 @@ final class NativeOpusCodec {
     /// Decodes one incoming WebRTC Opus RTP payload into 24 kHz mono PCM16.
     func decodeTo24k(_ opusPacket: Data) -> Data? {
         guard let decoder, !opusPacket.isEmpty else { return nil }
-        let feed = Feed(opusPacket)
-        feed.pktDesc = AudioStreamPacketDescription(
-            mStartOffset: 0,
-            mVariableFramesInPacket: 0,
-            mDataByteSize: UInt32(opusPacket.count)
-        )
+        let feed = Feed(opusPacket, packetSize: UInt32(opusPacket.count))
         var out48k = [Int16](repeating: 0, count: 2_880) // up to 60 ms @ 48 kHz
         let outBytes = UInt32(out48k.count * 2)
         var outPackets: UInt32 = 2_880
-        let st = out48k.withUnsafeMutableBytes { outPtr -> OSStatus in
-            var abl = AudioBufferList(
-                mNumberBuffers: 1,
-                mBuffers: AudioBuffer(
-                    mNumberChannels: 1,
-                    mDataByteSize: outBytes,
-                    mData: outPtr.baseAddress
+        let st = withExtendedLifetime(feed) {
+            out48k.withUnsafeMutableBytes { outPtr -> OSStatus in
+                var abl = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: outBytes,
+                        mData: outPtr.baseAddress
+                    )
                 )
-            )
-            return AudioConverterFillComplexBuffer(
-                decoder,
-                { _, ioNumPackets, ioData, outPktDesc, userData in
-                    let f = Unmanaged<Feed>.fromOpaque(userData!).takeUnretainedValue()
-                    if f.used {
-                        ioNumPackets.pointee = 0
-                        return NativeOpusCodec.kNeedMoreData
-                    }
-                    f.used = true
-                    ioNumPackets.pointee = 1
-                    f.bytes.withUnsafeBytes { rawPtr in
+                return AudioConverterFillComplexBuffer(
+                    decoder,
+                    { _, ioNumPackets, ioData, outPktDesc, userData in
+                        let f = Unmanaged<Feed>.fromOpaque(userData!).takeUnretainedValue()
+                        if f.used {
+                            ioNumPackets.pointee = 0
+                            return NativeOpusCodec.kNeedMoreData
+                        }
+                        f.used = true
+                        ioNumPackets.pointee = 1
                         ioData.pointee.mNumberBuffers = 1
                         ioData.pointee.mBuffers.mNumberChannels = 1
-                        ioData.pointee.mBuffers.mDataByteSize = UInt32(f.bytes.count)
-                        ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(mutating: rawPtr.baseAddress)
-                    }
-                    if let outPktDesc {
-                        withUnsafeMutablePointer(to: &f.pktDesc) { outPktDesc.pointee = $0 }
-                    }
-                    return noErr
-                },
-                Unmanaged.passUnretained(feed).toOpaque(),
-                &outPackets,
-                &abl,
-                nil
-            )
+                        ioData.pointee.mBuffers.mDataByteSize = UInt32(f.byteCount)
+                        ioData.pointee.mBuffers.mData = f.ptr
+                        if let outPktDesc {
+                            outPktDesc.pointee = f.pktDescPtr
+                        }
+                        return noErr
+                    },
+                    Unmanaged.passUnretained(feed).toOpaque(),
+                    &outPackets,
+                    &abl,
+                    nil
+                )
+            }
         }
         guard (st == noErr || st == Self.kNeedMoreData), outPackets >= 2 else { return nil }
         let n24 = Int(outPackets) / 2
@@ -153,38 +148,38 @@ final class NativeOpusCodec {
         let cap = UInt32(outBuf.count)
         var outPackets: UInt32 = 1
         var pktDesc = AudioStreamPacketDescription()
-        let st = outBuf.withUnsafeMutableBytes { outPtr -> OSStatus in
-            var abl = AudioBufferList(
-                mNumberBuffers: 1,
-                mBuffers: AudioBuffer(
-                    mNumberChannels: 1,
-                    mDataByteSize: cap,
-                    mData: outPtr.baseAddress
+        let st = withExtendedLifetime(feed) {
+            outBuf.withUnsafeMutableBytes { outPtr -> OSStatus in
+                var abl = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: cap,
+                        mData: outPtr.baseAddress
+                    )
                 )
-            )
-            return AudioConverterFillComplexBuffer(
-                encoder,
-                { _, ioNumPackets, ioData, _, userData in
-                    let f = Unmanaged<Feed>.fromOpaque(userData!).takeUnretainedValue()
-                    if f.used {
-                        ioNumPackets.pointee = 0
-                        return NativeOpusCodec.kNeedMoreData
-                    }
-                    f.used = true
-                    ioNumPackets.pointee = UInt32(f.bytes.count / 2)
-                    f.bytes.withUnsafeBytes { rawPtr in
+                return AudioConverterFillComplexBuffer(
+                    encoder,
+                    { _, ioNumPackets, ioData, _, userData in
+                        let f = Unmanaged<Feed>.fromOpaque(userData!).takeUnretainedValue()
+                        if f.used {
+                            ioNumPackets.pointee = 0
+                            return NativeOpusCodec.kNeedMoreData
+                        }
+                        f.used = true
+                        ioNumPackets.pointee = UInt32(f.byteCount / 2)
                         ioData.pointee.mNumberBuffers = 1
                         ioData.pointee.mBuffers.mNumberChannels = 1
-                        ioData.pointee.mBuffers.mDataByteSize = UInt32(f.bytes.count)
-                        ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(mutating: rawPtr.baseAddress)
-                    }
-                    return noErr
-                },
-                Unmanaged.passUnretained(feed).toOpaque(),
-                &outPackets,
-                &abl,
-                &pktDesc
-            )
+                        ioData.pointee.mBuffers.mDataByteSize = UInt32(f.byteCount)
+                        ioData.pointee.mBuffers.mData = f.ptr
+                        return noErr
+                    },
+                    Unmanaged.passUnretained(feed).toOpaque(),
+                    &outPackets,
+                    &abl,
+                    &pktDesc
+                )
+            }
         }
         guard (st == noErr || st == Self.kNeedMoreData), outPackets == 1, pktDesc.mDataByteSize > 0 else {
             return nil
@@ -192,11 +187,39 @@ final class NativeOpusCodec {
         return Data(outBuf.prefix(Int(pktDesc.mDataByteSize)))
     }
 
+    /// Pinned heap buffer so AudioConverterFillComplexBuffer never reads
+    /// temporary Swift closure pointers under `-O` release optimization.
     private final class Feed {
-        let bytes: [UInt8]
+        let ptr: UnsafeMutableRawPointer
+        let byteCount: Int
+        let pktDescPtr: UnsafeMutablePointer<AudioStreamPacketDescription>
         var used = false
-        var pktDesc = AudioStreamPacketDescription()
-        init(_ data: Data) { self.bytes = [UInt8](data) }
+
+        init(_ data: Data, packetSize: UInt32 = 0) {
+            let buf = UnsafeMutableRawPointer.allocate(byteCount: max(1, data.count), alignment: 8)
+            if !data.isEmpty {
+                data.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        buf.copyMemory(from: base, byteCount: data.count)
+                    }
+                }
+            }
+            let pd = UnsafeMutablePointer<AudioStreamPacketDescription>.allocate(capacity: 1)
+            pd.initialize(to: AudioStreamPacketDescription(
+                mStartOffset: 0,
+                mVariableFramesInPacket: 0,
+                mDataByteSize: packetSize
+            ))
+            self.ptr = buf
+            self.byteCount = data.count
+            self.pktDescPtr = pd
+        }
+
+        deinit {
+            ptr.deallocate()
+            pktDescPtr.deinitialize(count: 1)
+            pktDescPtr.deallocate()
+        }
     }
 }
 
@@ -236,6 +259,8 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
     private var firstSpeechAudioLogged = false
     private var speechHangoverChunks = 0
     private static let speechRMSThreshold = 0.004
+    /// Coalesces multi-item Realtime responses so `onSaid` fires once per turn.
+    private var responseTranscriptParts: [String] = []
 
     // Caption flush timers for continuous translation mode
     private var heardText = ""
@@ -326,6 +351,25 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
                     "session": ["type": "realtime", "instructions": text] as [String: Any],
                 ])
             }
+        }
+    }
+
+    func addContextNote(_ text: String) {
+        guard bridgeMode == .realtime else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self, !self.closed, self.ready else { return }
+            self.sendText([
+                "type": "conversation.item.create",
+                "item": [
+                    "type": "message",
+                    "role": "system",
+                    "content": [
+                        ["type": "input_text", "text": trimmed],
+                    ],
+                ] as [String: Any],
+            ])
         }
     }
 
@@ -534,13 +578,15 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
 
     private func handleRealtimeEvent(_ type: String, event: [String: Any]) {
         switch type {
+        case "response.created":
+            responseTranscriptParts.removeAll(keepingCapacity: true)
         case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
             if let d = event["delta"] as? String, !d.isEmpty { onSaidDelta?(d) }
         case "conversation.item.input_audio_transcription.delta":
             if let d = event["delta"] as? String, !d.isEmpty { onHeardDelta?(d) }
         case "response.output_audio_transcript.done", "response.audio_transcript.done":
             if let t = (event["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-                onSaid?(t)
+                responseTranscriptParts.append(t)
             }
         case "conversation.item.input_audio_transcription.completed":
             if let t = (event["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
@@ -551,6 +597,11 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
         case "input_audio_buffer.speech_stopped":
             onSpeechStopped?()
         case "response.done":
+            if !responseTranscriptParts.isEmpty {
+                let merged = responseTranscriptParts.joined(separator: " ")
+                responseTranscriptParts.removeAll(keepingCapacity: true)
+                onSaid?(merged)
+            }
             if answerAfterCurrent, !closed {
                 answerAfterCurrent = false
                 sendText(["type": "response.create", "response": [:] as [String: Any]])

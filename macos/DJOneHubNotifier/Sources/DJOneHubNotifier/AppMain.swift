@@ -95,9 +95,27 @@ enum SelfTest {
             }
             let pkts = opus.encode24k(tone24k.withUnsafeBytes { Data($0) })
             precondition(pkts.count == 2)
+            _ = opus.decodeTo24k(pkts[0])
             let decoded = opus.decodeTo24k(pkts[1])
             precondition(decoded != nil && PCM.rms16(decoded!) > 0.1)
         }
+        // Verify accent/glossary transcription prompts and safe threshold JSON serialization
+        let zhPrompt = AICallAssistant.outboundTranscriptionPrompt(ownerName: "Wei", glossary: "发货、报关")
+        precondition(zhPrompt.contains("简体中文") && zhPrompt.contains("发货、报关"))
+        let enPrompt = AICallAssistant.inboundTranscriptionPrompt(language: "English", ownerName: "Wei", glossary: "Roy")
+        precondition(enPrompt.contains("slang") && enPrompt.contains("Roy"))
+        let rtcCfg = RealtimeVoiceSession.config(
+            model: "gpt-realtime-2.1",
+            instructions: "test",
+            voice: "cedar",
+            interrupt: false,
+            sourceLanguage: "zh",
+            transcriptionPrompt: zhPrompt,
+            fastServerVAD: true,
+            forWebRTC: true
+        )
+        let cfgJSON = try! String(data: JSONSerialization.data(withJSONObject: rtcCfg), encoding: .utf8)!
+        precondition(cfgJSON.contains("\"threshold\":0.5") && !cfgJSON.contains("0.520000"))
         print("DJOneHubNotifier self-test passed")
     }
 }

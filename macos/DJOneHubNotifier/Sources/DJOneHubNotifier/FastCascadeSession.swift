@@ -15,6 +15,10 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         var targetLangName: String       // e.g. "English" or "Simplified Chinese"
         var targetLangCode: String       // e.g. "en" or "zh"
         var ownerName: String
+        var glossary: String             // custom names, terms, or accent hints
+        var transcriptionPrompt: String  // bias prompt for OpenAI gpt-4o-transcribe
+        var vadPrefixMs: Int
+        var vadSilenceMs: Int
         var noiseReduction: String       // "near_field" or "far_field"
 
         // OpenAI base/key (used as zero-extra-key fallback for STT, MT, TTS)
@@ -63,6 +67,8 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
     private var oaiHeardDelta = ""
     // Rolling 4-turn context for natural pronoun/reference translation
     private var recentPairs: [(src: String, dst: String)] = []
+    // Recent context from the other party (cross-session sync)
+    private var otherPartyContext: [String] = []
 
     // Strict FIFO serial execution for MT -> TTS so audio never overlaps
     private let pipelineLock = NSLock()
@@ -125,6 +131,16 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
     func requestResponse(_ extra: String?) {}
     func updateInstructions(_ text: String) {}
 
+    func addContextNote(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            self.otherPartyContext.append(trimmed)
+            if self.otherPartyContext.count > 4 { self.otherPartyContext.removeFirst() }
+        }
+    }
+
     func close() {
         queue.async { [weak self] in
             guard let self, !self.closed else { return }
@@ -152,7 +168,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             dgLang = "multi"
         }
         var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
-        comps.queryItems = [
+        var items = [
             URLQueryItem(name: "model", value: "nova-3"),
             URLQueryItem(name: "encoding", value: "linear16"),
             URLQueryItem(name: "sample_rate", value: "24000"),
@@ -161,9 +177,20 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             URLQueryItem(name: "punctuate", value: "true"),
             URLQueryItem(name: "smart_format", value: "true"),
             URLQueryItem(name: "interim_results", value: "true"),
-            URLQueryItem(name: "endpointing", value: "260"),
-            URLQueryItem(name: "utterance_end_ms", value: "750"),
+            URLQueryItem(name: "endpointing", value: String(max(240, config.vadSilenceMs))),
+            URLQueryItem(name: "utterance_end_ms", value: String(max(750, config.vadSilenceMs + 450))),
         ]
+        // Deepgram Nova-3 domain keyterms boost recognition of names/jargon/accents.
+        let separators = CharacterSet(charactersIn: ",，、;；\n")
+        let keyterms = config.glossary
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+            .prefix(15)
+        for term in keyterms {
+            items.append(URLQueryItem(name: "keyterm", value: term))
+        }
+        comps.queryItems = items
         guard let url = comps.url else { onError?("Deepgram 地址无效"); return }
         var req = URLRequest(url: url)
         req.setValue("Token \(config.deepgramKey)", forHTTPHeaderField: "Authorization")
@@ -204,6 +231,10 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         if let code = config.sourceLangCode, !code.isEmpty {
             transcription["language"] = code
         }
+        let prompt = config.transcriptionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prompt.isEmpty {
+            transcription["prompt"] = prompt
+        }
         let session: [String: Any] = [
             "type": "transcription",
             "audio": [
@@ -214,8 +245,8 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
                     "turn_detection": [
                         "type": "server_vad",
                         "threshold": 0.5,
-                        "prefix_padding_ms": 180,
-                        "silence_duration_ms": 280,
+                        "prefix_padding_ms": config.vadPrefixMs,
+                        "silence_duration_ms": config.vadSilenceMs,
                     ] as [String: Any],
                 ] as [String: Any],
             ],
@@ -380,20 +411,34 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
     }
 
     private func translateAndSpeak(_ sourceText: String) async {
-        let cfg = queue.sync { self.config }
-        let contextPairs = queue.sync { self.recentPairs }
+        let (cfg, contextPairs, crossContext) = queue.sync {
+            (self.config, self.recentPairs, self.otherPartyContext)
+        }
         let t0 = Date()
 
         let ownerHint = cfg.ownerName.trimmingCharacters(in: .whitespaces).isEmpty
             ? ""
             : " Your client's name is \(cfg.ownerName); never misspell it."
+        let glossaryClean = cfg.glossary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let glossaryHint = glossaryClean.isEmpty
+            ? ""
+            : "\nImportant call vocabulary / names / accent hints: \(glossaryClean)."
+        let crossBlock = crossContext.isEmpty
+            ? ""
+            : "\nRecent context from the other side of the call (use this to resolve accents, homophones, and pronouns — do NOT translate these notes):\n"
+                + crossContext.joined(separator: "\n")
+        let isToChinese = cfg.targetLangCode == "zh"
+        let accentRule = isToChinese
+            ? "- The caller is on a phone line and may have a strong regional or non-native accent, slang, idioms, or ASR typos. Translate the TRUE intended meaning and slang sense into natural spoken Simplified Chinese (never literal word-for-word). If a critical number/name/word is clearly garbled and impossible to tell, translate the clear part and briefly note \"（刚才有个词没太听清）\" instead of inventing a wrong meaning."
+            : "- The transcript comes from casual accented Mandarin speech and may contain phonetic/homophone ASR typos (e.g. mixed z/zh, c/ch, s/sh, n/l, f/h, in/ing). Use pronunciation similarity and the conversation context to recover the speaker's TRUE intent before translating into natural, idiomatic spoken \(cfg.targetLangName)."
         let systemPrompt = """
-        You are a warm, natural, native-level phone interpreter translating \(cfg.sourceLangName) into spoken \(cfg.targetLangName).\(ownerHint)
+        You are a warm, natural, native-level phone interpreter translating \(cfg.sourceLangName) into spoken \(cfg.targetLangName).\(ownerHint)\(glossaryHint)\(crossBlock)
         Rules:
+        \(accentRule)
         - Sound like a real person talking casually and politely on a phone call — NEVER translate stiffly word-for-word.
         - Drop filler words ("这个", "那个", "嗯") and self-corrections; convey the real intent smoothly.
         - Keep every number, price, date, time, address, and person/company name 100% exact.
-        - Output ONLY the spoken \(cfg.targetLangName) translation. No quotes, no explanations, no prefixes.
+        - Output ONLY the spoken \(cfg.targetLangName) translation. Never add meta-commentary like "Okay, let me translate that", quotes, or prefixes.
         """
 
         var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]

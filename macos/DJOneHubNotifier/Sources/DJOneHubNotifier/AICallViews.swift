@@ -703,6 +703,26 @@ struct AICallSettingsCard: View {
                 Spacer()
             }
 
+            row("口音识别节奏") {
+                Picker("", selection: $aiSettings.vadPace) {
+                    Text("极速抢答 (280ms)").tag("fast")
+                    Text("均衡推荐 (400ms · 口音更准)").tag("balanced")
+                    Text("稳准长句 (560ms · 重口音更稳)").tag("accurate")
+                }
+                .labelsHidden()
+                .frame(width: 230)
+                Spacer()
+            }
+
+            row("常用词/口音") {
+                TextField("可选：填常聊的词、产品名、客户名或口音，如：发货、报价、Roy、南方口音", text: $aiSettings.glossary)
+                    .textFieldStyle(.roundedBorder)
+            }
+            Text("把行业词、产品名或口音特点填在这里，中文听写和英文俚语/口音识别都会明显更准。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.leading, 102)
+
             Toggle("通话中自动滚动更新「实时谈话概要」（防忘掉前面聊的内容）", isOn: $aiSettings.autoLiveSummary)
                 .font(.callout)
 

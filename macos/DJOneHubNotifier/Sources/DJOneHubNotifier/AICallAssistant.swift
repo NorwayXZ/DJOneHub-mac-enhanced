@@ -47,6 +47,19 @@ final class AICallSettings: ObservableObject {
     /// Auto-detect caller language at the start of a call. Off by default so
     /// accented English doesn't unexpectedly flip mid-call.
     @AppStorage("ai.autoDetectLanguage") var autoDetectLanguage = false
+    /// Custom call vocabulary, names, company/product terms, or accent hints
+    /// injected into both ASR (`transcription.prompt` / Deepgram `keyterm`) and interpreter prompts.
+    @AppStorage("ai.glossary") var glossary = ""
+    /// Pause tolerance before the AI cuts a turn: "fast" (280 ms), "balanced" (400 ms, default), "accurate" (560 ms).
+    @AppStorage("ai.vadPace") var vadPace = "balanced"
+
+    var vadTimings: (prefixMs: Int, silenceMs: Int) {
+        switch vadPace {
+        case "fast": return (200, 280)
+        case "accurate": return (300, 560)
+        default: return (260, 400)
+        }
+    }
 
     /// "openai" or "gemini": which live voice engine the call AI uses.
     @Published var provider = UserDefaults.standard.string(forKey: "ai.provider") ?? "openai" {
@@ -371,6 +384,8 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
     private var ready = false
     private var queuedResponse: [String: Any]?
     private var answerAfterCurrent = false
+    /// Coalesces multi-item Realtime responses so `onSaid` fires once per turn.
+    private var responseTranscriptParts: [String] = []
     private static let harmlessErrors: Set<String> = [
         "response_cancel_not_active",
         "input_audio_buffer_commit_empty",
@@ -439,6 +454,24 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
         }
     }
 
+    func addContextNote(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        queue.async { [weak self] in
+            guard let self, !self.closed, self.ready else { return }
+            self.send([
+                "type": "conversation.item.create",
+                "item": [
+                    "type": "message",
+                    "role": "system",
+                    "content": [
+                        ["type": "input_text", "text": trimmed],
+                    ],
+                ] as [String: Any],
+            ])
+        }
+    }
+
     func requestResponse(_ extra: String? = nil) {
         var response: [String: Any] = [:]
         if let extra { response["instructions"] = baseInstructions + "\n\nRight now: " + extra }
@@ -489,6 +522,8 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
               let type = event["type"] as? String else { return }
         if !type.hasSuffix(".delta") { AICallLog.write("\(tag) " + (type == "error" ? "error \(text.prefix(300))" : type)) }
         switch type {
+        case "response.created":
+            responseTranscriptParts.removeAll(keepingCapacity: true)
         case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
             if let d = event["delta"] as? String, !d.isEmpty { onSaidDelta?(d) }
         case "conversation.item.input_audio_transcription.delta":
@@ -514,7 +549,7 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
             }
         case "response.output_audio_transcript.done", "response.audio_transcript.done":
             if let t = (event["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-                onSaid?(t)
+                responseTranscriptParts.append(t)
             }
         case "conversation.item.input_audio_transcription.completed":
             if let t = (event["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
@@ -526,6 +561,11 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
             awaitingFirstAudio = true
             onSpeechStopped?()
         case "response.done":
+            if !responseTranscriptParts.isEmpty {
+                let merged = responseTranscriptParts.joined(separator: " ")
+                responseTranscriptParts.removeAll(keepingCapacity: true)
+                onSaid?(merged)
+            }
             queue.async { [weak self] in
                 guard let self, self.answerAfterCurrent, !self.closed else { return }
                 self.answerAfterCurrent = false
@@ -563,8 +603,11 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
         interrupt: Bool,
         transcribe: Bool = true,
         sourceLanguage: String? = nil,
+        transcriptionPrompt: String? = nil,
         noiseReduction: String? = nil,
         fastServerVAD: Bool = false,
+        vadPrefixMs: Int = 260,
+        vadSilenceMs: Int = 400,
         eagerness: String = "high",
         forWebRTC: Bool = false
     ) -> [String: Any] {
@@ -573,11 +616,13 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
             input["format"] = ["type": "audio/pcm", "rate": 24_000]
         }
         if fastServerVAD {
+            // Note: keep threshold at 0.5 (exact IEEE-754 binary float) so
+            // JSONSerialization never emits 17-digit decimals rejected by OpenAI.
             input["turn_detection"] = [
                 "type": "server_vad",
-                "threshold": 0.52,
-                "prefix_padding_ms": 180,
-                "silence_duration_ms": 280,
+                "threshold": 0.5,
+                "prefix_padding_ms": vadPrefixMs,
+                "silence_duration_ms": vadSilenceMs,
                 "create_response": true,
                 "interrupt_response": interrupt,
             ] as [String: Any]
@@ -595,6 +640,9 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
         if transcribe {
             var tr: [String: Any] = ["model": "gpt-4o-transcribe"]
             if let lang = sourceLanguage, !lang.isEmpty { tr["language"] = lang }
+            if let prompt = transcriptionPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+                tr["prompt"] = prompt
+            }
             input["transcription"] = tr
         }
         var output: [String: Any] = ["voice": voice]
@@ -674,39 +722,80 @@ final class AICallAssistant: ObservableObject {
 
     var isOn: Bool { mode != .off }
 
-    // MARK: Natural Human Interpreter Prompts
+    // MARK: Natural Human Interpreter & ASR Prompts
 
-    static func interpreterBase(ownerName: String) -> String {
+    static func outboundTranscriptionPrompt(ownerName: String, glossary: String) -> String {
+        var parts = [
+            "请严格使用简体中文转写普通话电话语音（绝不使用繁体字或粤语，忽略背景杂音）。说话人可能带地方口音、平翘舌或前后鼻音不明显，请按真实意思准确转写。",
+        ]
+        let owner = ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !owner.isEmpty { parts.append("说话人称呼：\(owner)。") }
+        let g = glossary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !g.isEmpty { parts.append("常用词、人名、公司名与口音提示：\(g)。") }
+        return parts.joined(separator: " ")
+    }
+
+    static func inboundTranscriptionPrompt(language: String, ownerName: String, glossary: String) -> String {
+        var parts = [
+            "Live 8 kHz phone call in natural spoken \(language). The caller may have a regional or non-native accent and use slang, contractions, or idioms. Transcribe faithfully in \(language) only.",
+        ]
+        let owner = ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !owner.isEmpty { parts.append("Client name: \(owner).") }
+        let g = glossary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !g.isEmpty { parts.append("Names/vocabulary/context: \(g).") }
+        return parts.joined(separator: " ")
+    }
+
+    static func interpreterBase(ownerName: String, glossary: String = "") -> String {
         let nameHint = ownerName.trimmingCharacters(in: .whitespaces).isEmpty
             ? ""
             : " Your client's name is \(ownerName.trimmingCharacters(in: .whitespaces)); never mispronounce or alter it."
+        let glossaryClean = glossary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let glossaryHint = glossaryClean.isEmpty
+            ? ""
+            : " Key names, domain terms, or accent context for this call: \(glossaryClean)."
         return """
-        You are a warm, natural, native-level human phone interpreter.\(nameHint) \
-        Speak ONLY the translation in first person — never add greetings, commentary, \
-        explanations, or "he said". Sound like a real friendly human talking naturally \
-        on a phone call: relaxed conversational speed, contractions, everyday phrasing, \
-        natural emotion matching the speaker — NEVER stiff, robotic, or word-for-word.
+        You are a warm, natural, native-level human phone interpreter.\(nameHint)\(glossaryHint) \
+        CRITICAL RULES: \
+        (1) Speak ONLY one direct translation per turn in first person — NEVER say "Okay, let me translate that", \
+        "Sure", "Here is the translation", greetings, commentary, or "he said". \
+        (2) System messages labeled "[Context only]" are background from the other side of the phone call to help \
+        you resolve accents, slang, and homophones — NEVER translate, acknowledge, or reply to context notes. \
+        (3) Sound like a real friendly human talking naturally on a phone call: relaxed conversational speed, \
+        contractions, everyday phrasing, natural emotion matching the speaker — NEVER stiff, robotic, or word-for-word.
         """
     }
 
-    static func inboundPrompt(ownerName: String) -> String {
-        interpreterBase(ownerName: ownerName) + """
+    static func inboundPrompt(ownerName: String, glossary: String = "") -> String {
+        interpreterBase(ownerName: ownerName, glossary: glossary) + """
 
-        Translate what the caller says into natural, colloquial spoken Simplified Chinese (Mandarin). \
-        Convey the real meaning the way a native Chinese speaker would casually say it on a phone call. \
-        Keep all names, numbers, prices, dates and times exact.
+        The caller is speaking over a narrowband phone line and may have a strong regional or non-native accent \
+        (e.g. British, Australian, Indian, European, African, Southeast Asian, Southern US) and may use slang, \
+        idioms, phrasal verbs, or casual street/business expressions. \
+        Listen closely to the audio AND use the conversation context to understand what they REALLY mean, then \
+        translate the true intended meaning and slang sense into natural, everyday spoken Simplified Chinese \
+        (Mandarin) — NEVER translate idioms literally (e.g. "ballpark figure" -> "大概报价", "cut me some slack" \
+        -> "通融一下", "all good / no worries" -> "没事儿/没问题"). \
+        Keep all names, numbers, prices, dates and times exact. \
+        IMPORTANT: If a critical word, number, price, or name is genuinely too muffled or garbled on the phone line \
+        to be sure, do NOT guess or invent a different meaning — translate the clear part and briefly add \
+        "（刚才那个词没太听清）" so your client knows to double-check.
         """
     }
 
-    static func outboundPrompt(ownerName: String, language lang: String) -> String {
-        interpreterBase(ownerName: ownerName) + """
+    static func outboundPrompt(ownerName: String, language lang: String, glossary: String = "") -> String {
+        interpreterBase(ownerName: ownerName, glossary: glossary) + """
 
-        Your client speaks Mandarin Chinese casually on the phone (sometimes pausing, saying "这个/那个/嗯", \
-        or rephrasing). Understand what they actually mean and say it immediately in smooth, idiomatic, \
-        natural spoken \(lang) the way a real native \(lang) speaker talks on the phone — NEVER translate \
-        literally word for word (for example, "吃饭了没有" -> "Have you eaten yet?", "你说话怎么这么奇怪" -> \
-        "Why do you sound so weird?"). Drop Chinese filler words; if they correct themselves, say only the \
-        final intent. Keep every fact, name, number, price, date and time 100% exact. Always speak \(lang).
+        Your client speaks Mandarin Chinese casually on the phone and may have a regional Chinese accent \
+        (e.g. softer consonants, mixed z/zh, c/ch, s/sh, n/l, f/h, or in/ing), speak fast, pause, say "这个/那个/嗯", \
+        or rephrase mid-sentence. \
+        Listen carefully to the actual audio AND the conversation context (especially what the caller just asked) \
+        to recover what your client REALLY means — NEVER turn an accented word into out-of-context nonsense. \
+        Say their real intent immediately in smooth, idiomatic, natural spoken \(lang) the way a real native \
+        \(lang) speaker talks on the phone — NEVER translate literally word for word (for example, "吃饭了没有" -> \
+        "Have you eaten yet?", "你说话怎么这么奇怪" -> "Why do you sound so weird?"). Drop Chinese filler words; \
+        if they correct themselves, say only the final intent. Keep every fact, name, number, price, date and time \
+        100% exact. Always speak \(lang) only.
         """
     }
 
@@ -732,7 +821,7 @@ final class AICallAssistant: ObservableObject {
             self.label = label
         }
 
-        func retarget(_ lang: String, ownerName: String) {
+        func retarget(_ lang: String, ownerName: String, glossary: String) {
             language = lang
             let code = CallLanguage.find(lang).code
             if let live = outbound as? TranslateStreamSession {
@@ -741,12 +830,12 @@ final class AICallAssistant: ObservableObject {
                 if usesContinuousStream {
                     rtc.setTranslationLanguage(code)
                 } else {
-                    rtc.updateInstructions(AICallAssistant.outboundPrompt(ownerName: ownerName, language: lang))
+                    rtc.updateInstructions(AICallAssistant.outboundPrompt(ownerName: ownerName, language: lang, glossary: glossary))
                 }
             } else if let cascade = outbound as? FastCascadeSession {
                 cascade.setTargetLanguage(name: lang, code: code)
             } else {
-                outbound.updateInstructions(AICallAssistant.outboundPrompt(ownerName: ownerName, language: lang))
+                outbound.updateInstructions(AICallAssistant.outboundPrompt(ownerName: ownerName, language: lang, glossary: glossary))
             }
         }
 
@@ -785,7 +874,11 @@ final class AICallAssistant: ObservableObject {
         let engine = desiredEngineKey()
         let outNR = settings.headsetMode ? "near_field" : "far_field"
         let owner = settings.ownerName
+        let glossary = settings.glossary
+        let vad = settings.vadTimings
         let customerCode = autoLanguage ? nil : CallLanguage.find(lang).code
+        let inASRPrompt = Self.inboundTranscriptionPrompt(language: lang, ownerName: owner, glossary: glossary)
+        let outASRPrompt = Self.outboundTranscriptionPrompt(ownerName: owner, glossary: glossary)
 
         switch engine {
         case "cascade":
@@ -795,6 +888,10 @@ final class AICallAssistant: ObservableObject {
                 targetLangName: "Simplified Chinese (Mandarin)",
                 targetLangCode: "zh",
                 ownerName: owner,
+                glossary: glossary,
+                transcriptionPrompt: inASRPrompt,
+                vadPrefixMs: vad.prefixMs,
+                vadSilenceMs: vad.silenceMs,
                 noiseReduction: "far_field",
                 openAIBase: settings.trimmedBase,
                 openAIKey: settings.apiKey,
@@ -815,6 +912,10 @@ final class AICallAssistant: ObservableObject {
                 targetLangName: lang,
                 targetLangCode: CallLanguage.find(lang).code,
                 ownerName: owner,
+                glossary: glossary,
+                transcriptionPrompt: outASRPrompt,
+                vadPrefixMs: vad.prefixMs,
+                vadSilenceMs: vad.silenceMs,
                 noiseReduction: outNR,
                 openAIBase: settings.trimmedBase,
                 openAIKey: settings.apiKey,
@@ -899,24 +1000,30 @@ final class AICallAssistant: ObservableObject {
             attachWarmError(pair)
             let inSess = RealtimeVoiceSession.config(
                 model: settings.realtimeModel,
-                instructions: Self.inboundPrompt(ownerName: owner),
+                instructions: Self.inboundPrompt(ownerName: owner, glossary: glossary),
                 voice: settings.voice,
                 interrupt: false,
                 transcribe: true,
                 sourceLanguage: customerCode,
+                transcriptionPrompt: inASRPrompt,
                 noiseReduction: "far_field",
                 fastServerVAD: true,
+                vadPrefixMs: vad.prefixMs,
+                vadSilenceMs: vad.silenceMs,
                 forWebRTC: true
             )
             let outSess = RealtimeVoiceSession.config(
                 model: settings.realtimeModel,
-                instructions: Self.outboundPrompt(ownerName: owner, language: lang),
+                instructions: Self.outboundPrompt(ownerName: owner, language: lang, glossary: glossary),
                 voice: settings.voice,
                 interrupt: false,
                 transcribe: true,
                 sourceLanguage: "zh",
+                transcriptionPrompt: outASRPrompt,
                 noiseReduction: outNR,
                 fastServerVAD: true,
+                vadPrefixMs: vad.prefixMs,
+                vadSilenceMs: vad.silenceMs,
                 forWebRTC: true
             )
             inbound.connect(base: settings.trimmedBase, key: settings.apiKey, session: inSess)
@@ -933,10 +1040,14 @@ final class AICallAssistant: ObservableObject {
             let pair = InterpreterPair(inbound: inbound, outbound: outbound, language: lang, callID: callID,
                                        engineKey: engine, usesContinuousStream: false, label: lbl)
             attachWarmError(pair)
-            Self.connect(inbound, instructions: Self.inboundPrompt(ownerName: owner), interrupt: false,
-                         sourceLanguage: customerCode, noiseReduction: "far_field", fastServerVAD: true)
-            Self.connect(outbound, instructions: Self.outboundPrompt(ownerName: owner, language: lang), interrupt: false,
-                         sourceLanguage: "zh", noiseReduction: outNR, fastServerVAD: true)
+            Self.connect(inbound, instructions: Self.inboundPrompt(ownerName: owner, glossary: glossary), interrupt: false,
+                         sourceLanguage: customerCode, transcriptionPrompt: inASRPrompt,
+                         noiseReduction: "far_field", fastServerVAD: true,
+                         vadPrefixMs: vad.prefixMs, vadSilenceMs: vad.silenceMs)
+            Self.connect(outbound, instructions: Self.outboundPrompt(ownerName: owner, language: lang, glossary: glossary), interrupt: false,
+                         sourceLanguage: "zh", transcriptionPrompt: outASRPrompt,
+                         noiseReduction: outNR, fastServerVAD: true,
+                         vadPrefixMs: vad.prefixMs, vadSilenceMs: vad.silenceMs)
             return pair
         }
     }
@@ -979,7 +1090,7 @@ final class AICallAssistant: ObservableObject {
         if let warm = warmInterpreter, warm.callID == callID, !warm.broken, warm.engineKey == wantEngine {
             pair = warm
             AICallLog.write("timing: using prewarmed interpreter (\(warm.engineKey))")
-            if warm.language != lang { warm.retarget(lang, ownerName: settings.ownerName) }
+            if warm.language != lang { warm.retarget(lang, ownerName: settings.ownerName, glossary: settings.glossary) }
             warm.setHeadsetMode(settings.headsetMode)
         } else {
             warmInterpreter?.close()
@@ -1006,9 +1117,12 @@ final class AICallAssistant: ObservableObject {
             self?.settle("in.heard", .them, t)
             self?.noticeLanguage(of: t)
         } }
-        inbound.onSaid = { [weak self] t in Task { @MainActor in
+        inbound.onSaid = { [weak self, weak outbound] t in Task { @MainActor in
             self?.settle("in.said", .them, chinese: true, t)
             self?.setPhase("\(pair.label) · 直接对话")
+            if t.count >= 2 {
+                outbound?.addContextNote("[Context only] The caller just said (Chinese meaning): \(t)")
+            }
         } }
 
         let outDecimator = PhoneDecimator()
@@ -1027,10 +1141,13 @@ final class AICallAssistant: ObservableObject {
             self?.draft("out.said", .me, outboundTranslation: true, d)
         } }
         outbound.onHeard = { [weak self] t in Task { @MainActor in self?.settle("out.heard", .me, t) } }
-        outbound.onSaid = { [weak self] t in
+        outbound.onSaid = { [weak self, weak inbound] t in
             Task { @MainActor in
                 self?.settle("out.said", .me, outboundTranslation: true, t)
                 self?.setPhase("\(pair.label) · 直接对话")
+                if t.count >= 2 {
+                    inbound?.addContextNote("[Context only] Your client just told the caller: \(t)")
+                }
             }
         }
         for s in [inbound, outbound] {
@@ -1158,7 +1275,7 @@ final class AICallAssistant: ObservableObject {
         }
         language = lang
         if mode == .translate, outboundSession != nil, let pair = interpreterPair {
-            pair.retarget(lang.id, ownerName: settings.ownerName)
+            pair.retarget(lang.id, ownerName: settings.ownerName, glossary: settings.glossary)
             if auto {
                 autoDetectedOnce = true
                 add(.note, "识别到客户说\(lang.name)，已锁定输出为\(lang.name)（可手动改）")
@@ -1384,8 +1501,11 @@ final class AICallAssistant: ObservableObject {
         eagerness: String = "high",
         transcribe: Bool = true,
         sourceLanguage: String? = nil,
+        transcriptionPrompt: String? = nil,
         noiseReduction: String? = nil,
-        fastServerVAD: Bool = false
+        fastServerVAD: Bool = false,
+        vadPrefixMs: Int = 260,
+        vadSilenceMs: Int = 400
     ) {
         let settings = AICallSettings.shared
         if let g = s as? GeminiLiveSession {
@@ -1402,8 +1522,11 @@ final class AICallAssistant: ObservableObject {
                     interrupt: interrupt,
                     transcribe: transcribe,
                     sourceLanguage: sourceLanguage,
+                    transcriptionPrompt: transcriptionPrompt,
                     noiseReduction: noiseReduction,
                     fastServerVAD: fastServerVAD,
+                    vadPrefixMs: vadPrefixMs,
+                    vadSilenceMs: vadSilenceMs,
                     eagerness: eagerness,
                     forWebRTC: false
                 )
@@ -1556,8 +1679,11 @@ final class AICallAssistant: ObservableObject {
                 }
                 return l.text.isEmpty ? nil : "客户：\(l.text)"
             case "我":
-                let text = l.text.isEmpty ? (l.translation ?? "") : l.text
-                return text.isEmpty ? nil : "我：\(text)"
+                let raw = l.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let tr = (l.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty && !tr.isEmpty { return "我：\(raw)（发给对方的译文：\(tr)）" }
+                if !raw.isEmpty { return "我：\(raw)" }
+                return tr.isEmpty ? nil : "我（译文）：\(tr)"
             case "AI":
                 if let zh = l.chinese, !zh.isEmpty { return "AI替我说：\(zh)" }
                 return l.text.isEmpty ? nil : "AI替我说：\(l.text)"
@@ -1596,7 +1722,8 @@ final class AICallAssistant: ObservableObject {
         要求：
         1. 全部用简体中文，大白话、短句、一眼能扫完，每组最多 5 条。
         2. 只写对话里真实出现过的信息，绝不编造。
-        3. 重要数字、金额、日期、人名、公司名必须原样保留。\(prevBlock)
+        3. 重要数字、金额、日期、人名、公司名必须原样保留。
+        4. 语音听写偶尔会出现同音错字（例如把“发货”写成“花卉”），请结合括号里的译文和上下文还原真实意思，不要照抄明显错别字。\(prevBlock)
 
         【对话记录】
         \(transcript)
