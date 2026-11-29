@@ -48,6 +48,10 @@ final class AICallSettings: ObservableObject {
     @AppStorage("ai.fishModel") var fishModel = "s2.1-pro"
     @AppStorage("ai.fishVoiceID") var fishVoiceID = ""
     @AppStorage("ai.fishVoiceTitle") var fishVoiceTitle = ""
+    /// Speaking speed for Fish Audio cloned outbound speech (0.85..1.1; 0.95 recommended for telephone clarity).
+    @AppStorage("ai.fishSpeechSpeed") var fishSpeechSpeed: Double = 0.95
+    /// Applies real-time de-box / consonant-clarity EQ on cloned speech before 8 kHz phone decimation.
+    @AppStorage("ai.fishTelephoneClarity") var fishTelephoneClarity = true
 
     /// Headset mode: disables the speaker echo-gate so you can speak naturally
     /// while hearing the Chinese translation, and switches noise reduction to `near_field`.
@@ -1533,6 +1537,7 @@ final class AICallAssistant: ObservableObject {
             fishKey: settings.fishKey,
             fishModel: settings.fishModel,
             fishVoiceID: settings.fishVoiceID,
+            fishSpeechSpeed: settings.fishSpeechSpeed,
             cartesiaKey: settings.cartesiaKey,
             cartesiaVoiceID: settings.cartesiaVoiceID,
             elevenLabsKey: settings.elevenLabsKey,
@@ -1615,6 +1620,7 @@ final class AICallAssistant: ObservableObject {
                 fishKey: settings.fishKey,
                 fishModel: settings.fishModel,
                 fishVoiceID: settings.fishVoiceID,
+                fishSpeechSpeed: settings.fishSpeechSpeed,
                 cartesiaKey: settings.cartesiaKey,
                 cartesiaVoiceID: settings.cartesiaVoiceID,
                 elevenLabsKey: settings.elevenLabsKey,
@@ -1855,6 +1861,8 @@ final class AICallAssistant: ObservableObject {
         let fishModel = settings.fishModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "s2.1-pro" : settings.fishModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let fishVoiceID = settings.fishVoiceID
+        let fishSpeed = settings.fishSpeechSpeed
+        let fishClarityEQ = settings.fishTelephoneClarity
         let langID = language.id
 
         prewarmGreetingTask = Task { [weak self] in
@@ -1881,9 +1889,10 @@ final class AICallAssistant: ObservableObject {
                         key: fishKey,
                         model: fishModel,
                         voiceID: fishVoiceID,
-                        text: greetingText
+                        text: greetingText,
+                        speed: fishSpeed
                     )
-                    pcm24 = res.pcm24k
+                    pcm24 = fishClarityEQ ? TelephoneVoiceClarityFilter().process(res.pcm24k) : res.pcm24k
                     usedClone = true
                     if res.fellBackToFree {
                         fishFallbackModel = res.effectiveModel
@@ -2025,8 +2034,11 @@ final class AICallAssistant: ObservableObject {
         } }
 
         let outDecimator = PhoneDecimator()
+        let outClarityFilter: TelephoneVoiceClarityFilter? = (settings.isFishVoiceCloneReady && settings.fishTelephoneClarity)
+            ? TelephoneVoiceClarityFilter() : nil
         outbound.onAudio = { [weak audio] pcm in
-            audio?.sendAssistantSpeech(outDecimator.process(pcm))
+            let shaped = outClarityFilter?.process(pcm) ?? pcm
+            audio?.sendAssistantSpeech(outDecimator.process(shaped))
         }
         outbound.onSpeechStarted = { [weak self] in
             Task { @MainActor in

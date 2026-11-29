@@ -171,6 +171,14 @@ enum SelfTest {
         precondition(CallLanguage.find("English").resolvedPickupGreeting(custom: "Hi there!") == "Hi there!")
         let chime = AICallAssistant.makeReadyChimePCM24k()
         precondition(chime.count > 4_000 && PCM.rms16(chime) > 0.02)
+        // Verify voice clone dry-sample DSP, telephone clarity EQ & Fish TTS payload
+        let ttsPayload = FishAudioService.buildTTSPayload(text: "Hello", voiceID: "v123", speed: 0.95)
+        precondition((ttsPayload["normalize"] as? Bool) == true && (ttsPayload["reference_id"] as? String) == "v123")
+        precondition(((ttsPayload["prosody"] as? [String: Any])?["speed"] as? Double) == 0.95)
+        let cleanedSample = VoiceSampleProcessor.cleanForCloning(chime)
+        precondition(cleanedSample.count >= 2 && PCM.rms16(cleanedSample) > 0.05)
+        let shapedPhone = TelephoneVoiceClarityFilter().process(chime)
+        precondition(shapedPhone.count == chime.count && PCM.rms16(shapedPhone) > 0.02)
         print("DJOneHubNotifier self-test passed")
     }
 }

@@ -1013,6 +1013,20 @@ struct AICallSettingsCard: View {
                         .padding(.leading, 102)
                 }
 
+                row("外语语速") {
+                    Picker("", selection: $aiSettings.fishSpeechSpeed) {
+                        Text("0.85x 偏慢超清楚").tag(0.85)
+                        Text("0.95x 清晰电话推荐").tag(0.95)
+                        Text("1.00x 标准语速").tag(1.0)
+                        Text("1.10x 稍快").tag(1.1)
+                    }
+                    .labelsHidden()
+                    .frame(width: 170)
+                    Toggle("去空房间混响 · 电话清晰人声优化", isOn: $aiSettings.fishTelephoneClarity)
+                        .font(.caption)
+                    Spacer()
+                }
+
                 // One-click 10-15s in-app voice clone recorder + English voice preview!
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
@@ -1083,7 +1097,8 @@ struct AICallSettingsCard: View {
                     }
 
                     if voiceRecorder.isRecording {
-                        Text("参考朗读（用平时打电话的语气自然念 10–15 秒）：“你好，我是今天负责这批货对接的，价格、数量和发货时间咱们在电话里直接确认就行，有任何问题随时跟我说。”")
+                        let isoTag = voiceRecorder.usedVoiceIsolation ? "已开启苹果去回声降噪 · " : ""
+                        Text("\(isoTag)请尽量贴近麦克风（10–20 厘米）自然念 15 秒：“你好，我是今天负责这批货对接的，价格、数量和发货时间咱们在电话里直接确认就行，有任何问题随时跟我说。”")
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     } else if let msg = fishActionMessage {
@@ -1103,7 +1118,7 @@ struct AICallSettingsCard: View {
                             }
                         }
                     } else {
-                        Text("左右声道自动分工：你说中文翻给客户听用【你的克隆音色】，客户说话翻给你听用【普通标准音色】。提示：s2.1-pro 需在 fish.audio 充按量余额，暂时没充可直接选 s2.1-pro-free 免费用，通话时余额不足也会自动切免费版或 OpenAI 兜底，绝不让客户听静音。")
+                        Text("已内置去房间回声录音 + Fish 服务端音质清洗（enhance_audio_quality）+ 电话清晰均衡。如果之前录的样本有空房间感，建议戴耳机或贴近麦克风重新录 15 秒覆盖克隆。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1184,6 +1199,8 @@ struct AICallSettingsCard: View {
         let key = aiSettings.fishKey
         let model = aiSettings.fishModel
         let voiceID = aiSettings.fishVoiceID
+        let speed = aiSettings.fishSpeechSpeed
+        let clarityEQ = aiSettings.fishTelephoneClarity
         let owner = aiSettings.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
         let sample = owner.isEmpty
             ? "Hi there! Thanks for taking my call. Let's quickly confirm the shipment schedule and pricing together."
@@ -1195,9 +1212,11 @@ struct AICallSettingsCard: View {
                     key: key,
                     model: model,
                     voiceID: voiceID,
-                    text: sample
+                    text: sample,
+                    speed: speed
                 )
-                try voiceRecorder.playPreviewPCM24k(res.pcm24k)
+                let playbackPCM = clarityEQ ? TelephoneVoiceClarityFilter().process(res.pcm24k) : res.pcm24k
+                try voiceRecorder.playPreviewPCM24k(playbackPCM)
                 if res.fellBackToFree {
                     fishOfferFreeSwitch = true
                     fishActionMessage = "✓ 已用免费版 \(res.effectiveModel) 播放你的声音试听（\(model) 余额不足，点右侧直接切免费版，或去 fish.audio 充值）"

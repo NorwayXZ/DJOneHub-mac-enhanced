@@ -54,6 +54,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         var fishKey: String
         var fishModel: String
         var fishVoiceID: String
+        var fishSpeechSpeed: Double = 0.95
         var cartesiaKey: String
         var cartesiaVoiceID: String
         var elevenLabsKey: String
@@ -1026,14 +1027,11 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             return .transportError("地址无效")
         }
         let cleanKey = cfg.fishKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        var body: [String: Any] = [
-            "text": text,
-            "format": "pcm",
-            "sample_rate": 24_000,
-            "latency": "balanced",
-        ]
-        let vid = cfg.fishVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !vid.isEmpty { body["reference_id"] = vid }
+        let body = FishAudioService.buildTTSPayload(
+            text: text,
+            voiceID: cfg.fishVoiceID,
+            speed: cfg.fishSpeechSpeed
+        )
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"

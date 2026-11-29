@@ -130,7 +130,9 @@ enum FishAudioService {
         title: String,
         audioData: Data,
         filename: String = "my-voice.wav",
-        mimeType: String = "audio/wav"
+        mimeType: String = "audio/wav",
+        enhanceAudioQuality: Bool = true,
+        transcript: String? = nil
     ) async throws -> FishVoiceItem {
         let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanKey.isEmpty else { throw FishAudioError.missingKey }
@@ -148,9 +150,14 @@ enum FishAudioService {
         }
         addField("type", "tts")
         addField("title", title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "我的克隆音色" : title)
-        addField("description", "Cloned via DJOneHub for cross-lingual phone translation")
+        addField("description", "Cloned via DJOneHub for crisp cross-lingual phone translation")
         addField("visibility", "private")
         addField("train_mode", "fast")
+        // Enable Fish Audio's server-side studio denoising & de-reverb before cloning.
+        addField("enhance_audio_quality", enhanceAudioQuality ? "true" : "false")
+        if let tr = transcript?.trimmingCharacters(in: .whitespacesAndNewlines), !tr.isEmpty {
+            addField("texts", tr)
+        }
 
         body.append(Data("--\(boundary)\r\n".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"voices\"; filename=\"\(filename)\"\r\n".utf8))
@@ -177,8 +184,31 @@ enum FishAudioService {
         return item
     }
 
-    static func synthesizePCM24k(key: String, model: String, voiceID: String, text: String) async throws -> Data {
-        try await synthesizePCM24kWithFallback(key: key, model: model, voiceID: voiceID, text: text).pcm24k
+    /// Builds a consistent, telephone-optimized Fish Audio TTS JSON payload with
+    /// steadier articulation (`temperature: 0.5`, `top_p: 0.7`), text normalization,
+    /// and configurable speaking speed.
+    static func buildTTSPayload(text: String, voiceID: String, speed: Double = 0.95) -> [String: Any] {
+        let clampedSpeed = max(0.7, min(1.3, (speed * 100).rounded() / 100.0))
+        var payload: [String: Any] = [
+            "text": text,
+            "format": "pcm",
+            "sample_rate": 24_000,
+            "latency": "balanced",
+            "temperature": 0.5,
+            "top_p": 0.7,
+            "normalize": true,
+            "prosody": [
+                "speed": clampedSpeed,
+                "volume": 0,
+            ] as [String: Any],
+        ]
+        let vid = voiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !vid.isEmpty { payload["reference_id"] = vid }
+        return payload
+    }
+
+    static func synthesizePCM24k(key: String, model: String, voiceID: String, text: String, speed: Double = 0.95) async throws -> Data {
+        try await synthesizePCM24kWithFallback(key: key, model: model, voiceID: voiceID, text: text, speed: speed).pcm24k
     }
 
     /// Synthesizes 24 kHz mono PCM16 using the user's cloned voice, automatically retrying
@@ -187,20 +217,21 @@ enum FishAudioService {
         key: String,
         model: String,
         voiceID: String,
-        text: String
+        text: String,
+        speed: Double = 0.95
     ) async throws -> FishAudioSynthesisResult {
         let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanKey.isEmpty else { throw FishAudioError.missingKey }
         let requested = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "s2.1-pro" : model.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let first = try await synthesizeSingle(key: cleanKey, model: requested, voiceID: voiceID, text: text)
+        let first = try await synthesizeSingle(key: cleanKey, model: requested, voiceID: voiceID, text: text, speed: speed)
         if first.statusCode == 200, first.data.count >= 64 {
             return FishAudioSynthesisResult(pcm24k: first.data, effectiveModel: requested, fellBackToFree: false)
         }
         let firstMsg = extractErrorMessage(first.data) ?? "HTTP \(first.statusCode)"
         if isInsufficientCredit(statusCode: first.statusCode, message: firstMsg), requested != freeFallbackModel {
-            let retry = try await synthesizeSingle(key: cleanKey, model: freeFallbackModel, voiceID: voiceID, text: text)
+            let retry = try await synthesizeSingle(key: cleanKey, model: freeFallbackModel, voiceID: voiceID, text: text, speed: speed)
             if retry.statusCode == 200, retry.data.count >= 64 {
                 return FishAudioSynthesisResult(pcm24k: retry.data, effectiveModel: freeFallbackModel, fellBackToFree: true)
             }
@@ -234,19 +265,13 @@ enum FishAudioService {
         key: String,
         model: String,
         voiceID: String,
-        text: String
+        text: String,
+        speed: Double = 0.95
     ) async throws -> (data: Data, statusCode: Int) {
         guard let url = URL(string: "\(baseURL)/v1/tts") else {
             throw FishAudioError.badResponse("Fish Audio 地址无效")
         }
-        var payload: [String: Any] = [
-            "text": text,
-            "format": "pcm",
-            "sample_rate": 24_000,
-            "latency": "balanced",
-        ]
-        let vid = voiceID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !vid.isEmpty { payload["reference_id"] = vid }
+        let payload = buildTTSPayload(text: text, voiceID: voiceID, speed: speed)
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -273,6 +298,142 @@ enum FishAudioService {
 
     private static func extractError(_ data: Data) -> String? {
         extractErrorMessage(data)
+    }
+}
+
+// MARK: - Dry-Voice & Telephone Clarity DSP Filters (Removes Boxy Room Reverb)
+
+/// Direct Form II Transposed 2nd-order biquad filter for zero-allocation speech EQ.
+private struct BiquadFilter {
+    private let b0: Float, b1: Float, b2: Float, a1: Float, a2: Float
+    private var z1: Float = 0, z2: Float = 0
+
+    static func highPass(sampleRate: Double, freq: Double, q: Double = 0.7071) -> BiquadFilter {
+        let w0 = 2.0 * .pi * freq / sampleRate
+        let cosW = cos(w0)
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha
+        return BiquadFilter(
+            b0: Float(((1.0 + cosW) / 2.0) / a0),
+            b1: Float((-(1.0 + cosW)) / a0),
+            b2: Float(((1.0 + cosW) / 2.0) / a0),
+            a1: Float((-2.0 * cosW) / a0),
+            a2: Float((1.0 - alpha) / a0)
+        )
+    }
+
+    static func peakingEQ(sampleRate: Double, freq: Double, q: Double, gainDB: Double) -> BiquadFilter {
+        let a = pow(10.0, gainDB / 40.0)
+        let w0 = 2.0 * .pi * freq / sampleRate
+        let cosW = cos(w0)
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha / a
+        return BiquadFilter(
+            b0: Float((1.0 + alpha * a) / a0),
+            b1: Float((-2.0 * cosW) / a0),
+            b2: Float((1.0 - alpha * a) / a0),
+            a1: Float((-2.0 * cosW) / a0),
+            a2: Float((1.0 - alpha / a) / a0)
+        )
+    }
+
+    mutating func process(_ x: Float) -> Float {
+        let y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return y
+    }
+}
+
+/// Cleans a 24 kHz mono PCM16 voice sample before uploading for voice cloning:
+/// removes low-end rumble (<95 Hz), trims boxy room mud (~300 Hz), gently lifts
+/// vocal clarity (~3 kHz), trims leading/trailing dead room air, and normalizes loudness.
+enum VoiceSampleProcessor {
+    static func cleanForCloning(_ pcm24k: Data) -> Data {
+        let n = pcm24k.count / 2
+        guard n > 120 else { return pcm24k }
+
+        var samples = [Float](repeating: 0, count: n)
+        pcm24k.withUnsafeBytes { raw in
+            let s = raw.bindMemory(to: Int16.self)
+            for i in 0 ..< n {
+                samples[i] = Float(Int16(littleEndian: s[i])) / 32_768.0
+            }
+        }
+
+        // 1. De-boom + de-box + subtle presence EQ
+        var hp = BiquadFilter.highPass(sampleRate: 24_000, freq: 95, q: 0.7071)
+        var boxCut = BiquadFilter.peakingEQ(sampleRate: 24_000, freq: 300, q: 1.2, gainDB: -2.5)
+        var presence = BiquadFilter.peakingEQ(sampleRate: 24_000, freq: 3_000, q: 1.0, gainDB: 2.0)
+        for i in 0 ..< n {
+            var v = hp.process(samples[i])
+            v = boxCut.process(v)
+            v = presence.process(v)
+            samples[i] = v
+        }
+
+        // 2. Trim dead leading/trailing room noise (keep 120 ms gentle margin)
+        let threshold: Float = 0.012
+        let margin = 2_880 // 120 ms @ 24 kHz
+        let firstActive = samples.firstIndex(where: { abs($0) >= threshold }) ?? 0
+        let lastActive = samples.lastIndex(where: { abs($0) >= threshold }) ?? (n - 1)
+        let start = max(0, firstActive - margin)
+        let end = min(n - 1, lastActive + margin)
+        if end > start + 24_000 { // keep full sample if shorter than 1 s
+            samples = Array(samples[start ... end])
+        }
+
+        // 3. Normalize active RMS to clean -16 dBFS (0.158) with soft peak protection
+        var sumSq: Double = 0
+        var activeCount = 0
+        for v in samples where abs(v) >= 0.008 {
+            sumSq += Double(v * v)
+            activeCount += 1
+        }
+        let rms = activeCount > 0 ? sqrt(sumSq / Double(activeCount)) : 0
+        let gain: Float = rms > 0.002 ? Float(min(8.0, 0.158 / rms)) : 1.0
+
+        var out = [Int16](repeating: 0, count: samples.count)
+        for i in 0 ..< samples.count {
+            let boosted = samples[i] * gain
+            // Gentle soft limiter above 0.85 so peaks never clip harshly
+            let limited: Float = abs(boosted) > 0.85
+                ? (boosted > 0 ? 0.85 + 0.12 * tanh((boosted - 0.85) / 0.12) : -0.85 + 0.12 * tanh((boosted + 0.85) / 0.12))
+                : boosted
+            out[i] = Int16(max(-32_767, min(32_767, limited * 32_767.0))).littleEndian
+        }
+        return out.withUnsafeBytes { Data($0) }
+    }
+}
+
+/// Real-time 24 kHz streaming EQ applied to cloned outbound speech before 8 kHz
+/// phone decimation: carves out hollow small-room resonance (~320 Hz + <180 Hz)
+/// and lifts English consonant clarity (~2.6 kHz) so the caller hears crisp, close-mic speech.
+final class TelephoneVoiceClarityFilter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hp = BiquadFilter.highPass(sampleRate: 24_000, freq: 180, q: 0.7071)
+    private var boxCut = BiquadFilter.peakingEQ(sampleRate: 24_000, freq: 320, q: 1.1, gainDB: -3.5)
+    private var presence = BiquadFilter.peakingEQ(sampleRate: 24_000, freq: 2_600, q: 1.0, gainDB: 3.5)
+
+    func process(_ pcm24k: Data) -> Data {
+        let n = pcm24k.count / 2
+        guard n > 0 else { return pcm24k }
+        return lock.withLock {
+            var out = [Int16](repeating: 0, count: n)
+            pcm24k.withUnsafeBytes { raw in
+                let s = raw.bindMemory(to: Int16.self)
+                for i in 0 ..< n {
+                    var v = Float(Int16(littleEndian: s[i])) / 32_768.0
+                    v = hp.process(v)
+                    v = boxCut.process(v)
+                    v = presence.process(v)
+                    // Gentle soft ceiling for phone clarity without harsh clipping
+                    let shaped = abs(v) > 0.85 ? tanh(v) : v
+                    out[i] = Int16(max(-32_767, min(32_767, shaped * 32_767.0))).littleEndian
+                }
+            }
+            return out.withUnsafeBytes { Data($0) }
+        }
     }
 }
 
@@ -354,6 +515,7 @@ final class VoiceSampleRecorder: ObservableObject {
     @Published private(set) var elapsedSeconds: Double = 0
     @Published private(set) var inputLevel: Double = 0
     @Published private(set) var isPlayingPreview = false
+    @Published private(set) var usedVoiceIsolation = false
 
     private var engine: AVAudioEngine?
     private let capture = VoiceSampleBuffer()
@@ -368,6 +530,17 @@ final class VoiceSampleRecorder: ObservableObject {
 
         let engine = AVAudioEngine()
         let input = engine.inputNode
+        // Enable Apple's VoiceProcessingIO so built-in Mac mics suppress room echo/reverb
+        // right at capture (falls back gracefully on external devices that disallow VPIO).
+        var vpioEnabled = false
+        do {
+            try input.setVoiceProcessingEnabled(true)
+            input.isVoiceProcessingBypassed = false
+            input.isVoiceProcessingAGCEnabled = true
+            vpioEnabled = input.isVoiceProcessingEnabled
+        } catch {
+            vpioEnabled = false
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw FishAudioError.badResponse("没有可用的麦克风输入设备")
@@ -386,6 +559,7 @@ final class VoiceSampleRecorder: ObservableObject {
         startedAt = Date()
         elapsedSeconds = 0
         inputLevel = 0
+        usedVoiceIsolation = vpioEnabled
         isRecording = true
 
         timer?.invalidate()
@@ -397,13 +571,14 @@ final class VoiceSampleRecorder: ObservableObject {
         }
     }
 
-    /// Stops recording and returns a standard 24 kHz mono 16-bit WAV file.
+    /// Stops recording, cleans room mud/boom & normalizes loudness, and returns a 24 kHz mono WAV.
     func stopAndExportWAV() -> Data {
         stopEngineOnly()
         isRecording = false
         inputLevel = 0
         let raw = capture.drainPCM24k()
-        return FishAudioService.buildWAV(pcm: raw, sampleRate: 24_000, channels: 1)
+        let cleaned = VoiceSampleProcessor.cleanForCloning(raw)
+        return FishAudioService.buildWAV(pcm: cleaned, sampleRate: 24_000, channels: 1)
     }
 
     func cancelRecording() {
