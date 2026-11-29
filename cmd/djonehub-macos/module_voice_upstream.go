@@ -18,7 +18,11 @@ const (
 	voiceRouteLogFile      = "/run/mavo-voice-route.log"
 	voiceCalibrationPID    = "/run/mavo-alsaucm.pid"
 	voiceCalibrationLog    = "/run/mavo-alsaucm.log"
-	voiceRouteRetryWindow  = 30 * time.Second
+	// Short backoff so a transient VoLTE DSP race on pickup never locks out an active call.
+	voiceRouteRetryWindow = 2 * time.Second
+	// Minimum settle time after CLCC transitions to "active" so Qualcomm QDC507's
+	// VoLTE IMS audio bearer binds hw:0,4 before mavo-pcm-bridge opens it.
+	voiceActiveSettleDelay = 600 * time.Millisecond
 )
 
 type voiceRuntimeManifest struct {
@@ -104,6 +108,7 @@ func (a *app) ensureModuleVoiceRouteLocked() error {
 		}
 		return nil
 	}
+	a.moduleVoiceErr = ""
 	a.moduleVoiceMu.Unlock()
 
 	log.Printf("module voice: starting route")
@@ -317,30 +322,64 @@ func prepareModuleVoiceRuntimeOnADB(adb *adbClient, manifest *voiceRuntimeManife
 	return nil
 }
 
+func stripADBStatusSentinel(raw string) string {
+	if idx := strings.Index(raw, "__MAVO_STATUS_"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
+}
+
+func stopStuckVoiceRouteHelper(adb *adbClient, manifest *voiceRuntimeManifest) {
+	helperPath := voiceRemoteDir + "/" + manifest.Helper
+	cmd := "if test -s '" + voiceRoutePIDFile + "'; then " +
+		"read pid expected_start < '" + voiceRoutePIDFile + "' || true; " +
+		"current_start=$(cut -d ' ' -f 22 \"/proc/$pid/stat\" 2>/dev/null); " +
+		"argv0=$(tr '\\000' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null | sed -n '1p'); " +
+		"if test \"$current_start\" = \"$expected_start\" && test \"$argv0\" = '" + helperPath + "'; then " +
+		"kill -TERM \"$pid\" 2>/dev/null || true; " +
+		"n=0; while kill -0 \"$pid\" 2>/dev/null && test \"$n\" -lt 15; do sleep 0.1; n=$((n+1)); done; " +
+		"fi; rm -f '" + voiceRoutePIDFile + "'; fi; " +
+		"echo 0 > /sys/class/android_usb/f_audio/audio_enable 2>/dev/null || true"
+	_, _, _ = adb.shellChecked(cmd, 5*time.Second)
+}
+
 func (a *app) startModuleVoiceRoute() error {
 	manifest, err := loadVoiceManifest()
 	if err != nil {
 		return err
 	}
+
 	adb, err := openDJIUSBADB()
 	if err != nil {
 		return err
 	}
-	defer adb.Close()
+	defer func() {
+		if adb != nil {
+			adb.Close()
+		}
+	}()
 
 	if err := prepareModuleVoiceRuntimeOnADB(adb, manifest); err != nil {
 		return err
 	}
 
-	// startRouteOnly(): launch the voice-route-session helper and wait until
-	// the UAC route is RUNNING.
-	ready, err := voiceRouteIsReady(adb, manifest)
-	if err != nil {
-		return err
-	}
-	if ready {
+	// Already running from an earlier attempt that finished settling?
+	if ready, err := voiceRouteIsReady(adb, manifest); err == nil && ready {
 		return nil
 	}
+
+	// Let the modem's VoLTE IMS DSP settle briefly after CLCC flips to active;
+	// launching mavo-pcm-bridge at +30 ms can race hw:0,4 creation on QDC507.
+	// Placed after prepare so cold starts (which already took ~1.8 s) pay 0 ms extra.
+	a.callMu.RLock()
+	activeAt := a.callActiveAt
+	a.callMu.RUnlock()
+	if !activeAt.IsZero() {
+		if wait := voiceActiveSettleDelay - time.Since(activeAt); wait > 0 {
+			time.Sleep(wait)
+		}
+	}
+
 	helperPath := voiceRemoteDir + "/" + manifest.Helper
 	launch := "rm -f '" + voiceRoutePIDFile + "' '" + voiceRouteLogFile + "'; " +
 		"nohup '" + helperPath + "' --voice-route-session --verbose " +
@@ -348,32 +387,55 @@ func (a *app) startModuleVoiceRoute() error {
 		"starttime=$(cut -d ' ' -f 22 \"/proc/$pid/stat\" 2>/dev/null); " +
 		"case \"$pid:$starttime\" in :*|*:|*[!0-9:]*) false;; *) " +
 		"printf '%s %s\\n' \"$pid\" \"$starttime\" > '" + voiceRoutePIDFile + "';; esac"
-	launchErr := voiceShell(adb, launch, 8*time.Second)
-	// audio_enable=1 can momentarily re-enumerate the USB gadget; reconnect
-	// and verify instead of treating a lost reply as a failed start.
-	if launchErr != nil {
-		adb.Close()
-		adb, err = openDJIUSBADB()
-		if err != nil {
-			return fmt.Errorf("路由启动后 ADB 重连失败: %w（启动错误: %v）", err, launchErr)
+
+	// Try up to 2 attempts: if attempt 1 raced VoLTE DSP setup (didn't enter RUNNING
+	// within 3.5 s), cleanly stop the stuck helper and immediately re-launch once.
+	budgets := []time.Duration{3500 * time.Millisecond, 4500 * time.Millisecond}
+	var lastLaunchErr error
+	for attempt, budget := range budgets {
+		if attempt > 0 {
+			log.Printf("module voice: route not RUNNING on attempt 1, cleaning up and retrying")
+			stopStuckVoiceRouteHelper(adb, manifest)
+			time.Sleep(350 * time.Millisecond)
 		}
-		defer adb.Close()
-	}
-	for i := 0; i < 50; i++ {
-		ready, rerr := voiceRouteIsReady(adb, manifest)
-		if rerr != nil {
-			return rerr
+		lastLaunchErr = voiceShell(adb, launch, 8*time.Second)
+		// audio_enable=1 can momentarily re-enumerate the USB gadget; reconnect
+		// and verify instead of treating a lost reply as a failed start.
+		if lastLaunchErr != nil {
+			adb.Close()
+			adb, err = openDJIUSBADB()
+			if err != nil {
+				return fmt.Errorf("路由启动后 ADB 重连失败: %w（启动错误: %v）", err, lastLaunchErr)
+			}
 		}
-		if ready {
-			return nil
+		deadline := time.Now().Add(budget)
+		for time.Now().Before(deadline) {
+			ready, rerr := voiceRouteIsReady(adb, manifest)
+			if rerr != nil {
+				adb.Close()
+				adb, err = openDJIUSBADB()
+				if err != nil {
+					return rerr
+				}
+				continue
+			}
+			if ready {
+				return nil
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		time.Sleep(60 * time.Millisecond)
 	}
-	routeLog, _, _ := adb.shellChecked("test ! -f '"+voiceRouteLogFile+"' || tail -n 160 '"+voiceRouteLogFile+"'", 8*time.Second)
-	detail := strings.TrimSpace(routeLog)
-	if launchErr != nil {
-		detail = launchErr.Error() + "\n" + detail
+
+	diagCmd := "echo '=== log ==='; test ! -f '" + voiceRouteLogFile + "' || tail -n 80 '" + voiceRouteLogFile + "'; " +
+		"echo '=== audio_enable ==='; cat /sys/class/android_usb/f_audio/audio_enable 2>/dev/null || true; " +
+		"echo '=== pcm4p ==='; head -n 2 /proc/asound/card0/pcm4p/sub0/status 2>/dev/null || true; " +
+		"echo '=== pcm4c ==='; head -n 2 /proc/asound/card0/pcm4c/sub0/status 2>/dev/null || true"
+	routeLog, _, _ := adb.shellChecked(diagCmd, 8*time.Second)
+	detail := stripADBStatusSentinel(routeLog)
+	if lastLaunchErr != nil {
+		detail = lastLaunchErr.Error() + "\n" + detail
 	}
+	stopStuckVoiceRouteHelper(adb, manifest)
 	return fmt.Errorf("模块 D4/UAC 语音路由没有进入 RUNNING：%s", detail)
 }
 

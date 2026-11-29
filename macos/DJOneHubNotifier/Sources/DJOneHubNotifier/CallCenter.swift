@@ -92,6 +92,9 @@ final class CallCenter: ObservableObject {
                 maVoAudio.stop()
                 maVoAudioCallID = nil
                 maVoAudioStarting = false
+                if lastActionError?.contains("音频") == true {
+                    lastActionError = nil
+                }
             }
             if status.active == nil, previousID != nil, isRecording {
                 _ = try? await api.setCallRecording(false)
@@ -258,7 +261,16 @@ final class CallCenter: ObservableObject {
             Task {
                 do {
                     AICallLog.write("timing: mic ok, waiting for route")
-                    let config = try await self.waitForMaVoRoute()
+                    guard let config = try await self.waitForMaVoRoute(forCallID: call.id) else {
+                        self.maVoAudioStarting = false
+                        self.maVoAudioCallID = nil
+                        return
+                    }
+                    guard self.activeCall?.id == call.id else {
+                        self.maVoAudioStarting = false
+                        self.maVoAudioCallID = nil
+                        return
+                    }
                     AICallLog.write("timing: route ready, opening UAC")
                     self.maVoAudio.startUAC(
                         vendorID: config.vendorID,
@@ -274,30 +286,54 @@ final class CallCenter: ObservableObject {
                             self.lastActionError = nil
                             self.startPendingAI(for: call)
                         case .failure(let message):
-                            self.lastActionError = "MaVo 音频启动失败：\(message)"
                             self.maVoAudioCallID = nil
+                            // Ignore cancellation if the call already hung up / ended.
+                            if self.activeCall?.id == call.id {
+                                self.lastActionError = "MaVo 音频启动失败：\(message)"
+                            }
                         }
                     }
                 } catch {
                     self.maVoAudioStarting = false
                     self.maVoAudioCallID = nil
-                    self.lastActionError = "MaVo 音频准备失败：\(error.localizedDescription)"
+                    if self.activeCall?.id == call.id {
+                        self.lastActionError = "MaVo 音频准备失败：\(error.localizedDescription)"
+                    }
                 }
             }
         }
     }
 
-    private func waitForMaVoRoute() async throws -> MaVoAudioHostConfig {
+    /// Waits for the module's UAC route to become ready. Returns `nil` quietly if
+    /// the call ended while waiting; tolerates transient backend retry errors for
+    /// up to 18 s while the backend automatically re-attempts VoLTE route setup.
+    private func waitForMaVoRoute(forCallID callID: String) async throws -> MaVoAudioHostConfig? {
         let deadline = Date().addingTimeInterval(40)
+        var firstErrorAt: Date?
+        var lastRouteError = ""
         while Date() < deadline {
+            guard activeCall?.id == callID else { return nil }
             let config = try await api.maVoAudioHostConfig()
             if config.routeReady {
+                lastActionError = nil
                 return config
             }
             if let routeError = config.routeError, !routeError.isEmpty {
-                throw APIError.http(409, "模块语音路由准备失败：\(routeError)")
+                lastRouteError = routeError
+                if firstErrorAt == nil {
+                    firstErrorAt = Date()
+                    lastActionError = "模块音频正在自动重连，请稍候…"
+                } else if let t0 = firstErrorAt, Date().timeIntervalSince(t0) >= 18 {
+                    throw APIError.http(409, "模块语音路由准备失败：\(lastRouteError)")
+                }
+                try await Task.sleep(for: .milliseconds(250))
+            } else {
+                firstErrorAt = nil
+                try await Task.sleep(for: .milliseconds(70))
             }
-            try await Task.sleep(for: .milliseconds(70))
+        }
+        if !lastRouteError.isEmpty {
+            throw APIError.http(409, "模块语音路由准备失败：\(lastRouteError)")
         }
         throw APIError.http(409, "等待模块 UAC 语音路由超过 40 秒。请在设置中查看初始化诊断。")
     }

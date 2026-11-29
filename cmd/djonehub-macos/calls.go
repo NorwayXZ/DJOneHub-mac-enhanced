@@ -143,11 +143,22 @@ func (a *app) startCallPoller(ctx context.Context) {
 // falls back to the normal interval otherwise.
 func (a *app) nextCallPoll(normal time.Duration) time.Duration {
 	a.callMu.RLock()
-	defer a.callMu.RUnlock()
-	if a.activeCall != nil {
-		switch a.activeCall.State {
+	active := a.activeCall
+	swiftHost := a.swiftAudioHost
+	a.callMu.RUnlock()
+	if active != nil {
+		switch active.State {
 		case "dialing", "alerting", "incoming", "waiting":
 			return 200 * time.Millisecond
+		case "active":
+			if swiftHost {
+				a.moduleVoiceMu.Lock()
+				ready := a.moduleVoiceReady
+				a.moduleVoiceMu.Unlock()
+				if !ready {
+					return 1 * time.Second
+				}
+			}
 		}
 	}
 	return normal
@@ -225,6 +236,7 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 				a.callHistory = a.callHistory[:100]
 			}
 			a.activeCall = nil
+			a.callActiveAt = time.Time{}
 			a.hostMuted, a.hostRecording = false, false
 			// Only tear down the module voice route when a call actually
 			// ended; idle polls must not stop a route prepared in advance.
@@ -263,6 +275,11 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 			UpdatedAt: now,
 		}
 		a.activeCall = record
+		if selected.State == "active" {
+			a.callActiveAt = now
+		} else {
+			a.callActiveAt = time.Time{}
+		}
 		log.Printf("call started: number=%q state=%q direction=%q", selected.Number, selected.State, selected.Direction)
 		if selected.Direction == "incoming" && (selected.State == "incoming" || selected.State == "waiting") {
 			copy := *record
@@ -274,6 +291,9 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 		a.activeCall.State = selected.State
 		if prevState != selected.State {
 			log.Printf("call state %q -> %q (number=%q)", prevState, selected.State, selected.Number)
+			if selected.State == "active" {
+				a.callActiveAt = now
+			}
 		}
 		a.activeCall.UpdatedAt = now
 		if selected.Number != "" {
