@@ -49,6 +49,12 @@ final class AICallSettings: ObservableObject {
     @AppStorage("ai.callerMonitorVolume") var callerMonitorVolume: Double = 0.18
     /// Automatically refresh the rolling business summary while on a call.
     @AppStorage("ai.autoLiveSummary") var autoLiveSummary = true
+    /// Automatically summarize the customer's continuous monologue into a plain-Chinese
+    /// takeaway card right when they stop speaking (just before you reply).
+    @AppStorage("ai.autoCustomerTurnDigest") var autoCustomerTurnDigest = true
+    /// Optional voice mode: mute fragmented live Chinese playback while the customer
+    /// is speaking, then speak the organized Chinese summary aloud once they finish.
+    @AppStorage("ai.customerDigestVoiceMode") var customerDigestVoiceMode = false
     /// Auto-detect caller language at the start of a call. Off by default so
     /// accented English doesn't unexpectedly flip mid-call.
     @AppStorage("ai.autoDetectLanguage") var autoDetectLanguage = false
@@ -1163,7 +1169,7 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
 
 /// One entry in the live call log.
 struct AICaption: Identifiable, Equatable {
-    enum Speaker { case them, me, ai, note }
+    enum Speaker { case them, me, ai, note, digest }
     let id = UUID()
     let speaker: Speaker
     var text: String
@@ -1188,6 +1194,8 @@ final class AICallAssistant: ObservableObject {
     @Published private(set) var isSummarizing = false
     @Published private(set) var summaryError: String?
     @Published private(set) var summary: String?
+    @Published private(set) var latestCustomerDigest: CustomerTurnDigest?
+    @Published private(set) var isDigestingCustomerTurn = false
     @Published private(set) var previousCall: AICallRecord?
     @Published private(set) var lastError: String?
     @Published private(set) var directMicPassthrough = false
@@ -1207,12 +1215,20 @@ final class AICallAssistant: ObservableObject {
     private var goal = ""
     private let settings = AICallSettings.shared
     private let headsetFlag = AtomicBool(false)
+    private let customerDigestVoiceFlag = AtomicBool(false)
 
     // Rolling summary scheduling state
     private var settledTurnsSinceSummary = 0
     private var lastSummaryAt: Date = .distantPast
     private var summaryTask: Task<Void, Never>?
     private var autoDetectedOnce = false
+
+    // Customer turn-end digest state (auto-summarizes customer monologue right when they pause)
+    private var customerTurnCaptionIDs: [UUID] = []
+    private var customerTurnSpeaking = false
+    private var customerTurnTimer: Task<Void, Never>?
+    private var customerDigestTask: Task<Void, Never>?
+    private var customerDigestSpeakTask: Task<Void, Never>?
 
     // Strict FIFO queues preventing late translations from attaching to the NEXT sentence!
     private var inboundAwaitingChinese: [UUID] = []
@@ -1596,6 +1612,7 @@ final class AICallAssistant: ObservableObject {
         let lang = language.id
         CallLanguageMemory.remember(language, for: number)
         headsetFlag.value = settings.headsetMode
+        customerDigestVoiceFlag.value = settings.customerDigestVoiceMode && settings.hasOpenAIKey
         audio.setCallerMonitorVolume(Float(settings.callerMonitorVolume))
 
         let wantEngine = desiredEngineKey()
@@ -1620,20 +1637,33 @@ final class AICallAssistant: ObservableObject {
 
         let gate = SpeakerGate()
         let headset = headsetFlag
+        let digestVoice = customerDigestVoiceFlag
 
-        inbound.onAudio = { [weak audio] pcm in audio?.playAssistant(pcm) }
-        inbound.onSpeechStarted = { [weak self] in Task { @MainActor in self?.setPhase("客户正在说…") } }
+        inbound.onAudio = { [weak audio] pcm in
+            if !digestVoice.value { audio?.playAssistant(pcm) }
+        }
+        inbound.onSpeechStarted = { [weak self] in Task { @MainActor in
+            self?.setPhase("客户正在说…")
+            self?.noteCustomerSpeechStarted()
+        } }
+        inbound.onSpeechStopped = { [weak self] in Task { @MainActor in
+            self?.noteCustomerSpeechStopped()
+        } }
         inbound.onHeardDelta = { [weak self] d in Task { @MainActor in self?.draft("in.heard", .them, d) } }
         inbound.onSaidDelta = { [weak self] d in Task { @MainActor in
-            self?.setPhase("正在翻成中文给你听…")
+            self?.setPhase(self?.settings.customerDigestVoiceMode == true ? "客户说话中 · 停嘴后汇总念给你…" : "正在翻成中文给你听…")
             self?.draft("in.said", .them, chinese: true, d)
         } }
         inbound.onHeard = { [weak self] t in Task { @MainActor in
-            self?.settle("in.heard", .them, t)
+            if let id = self?.settle("in.heard", .them, t) {
+                self?.noteCustomerTurnBubble(id)
+            }
             self?.noticeLanguage(of: t)
         } }
         inbound.onSaid = { [weak self, weak outbound] t in Task { @MainActor in
-            self?.settle("in.said", .them, chinese: true, t)
+            if let id = self?.settle("in.said", .them, chinese: true, t) {
+                self?.noteCustomerTurnBubble(id)
+            }
             self?.setPhase("待命 · 直接对话")
             if t.count >= 2 {
                 outbound?.addContextNote("[Context only] The caller just said (Chinese meaning): \(t)")
@@ -1645,7 +1675,11 @@ final class AICallAssistant: ObservableObject {
             audio?.sendAssistantSpeech(outDecimator.process(pcm))
         }
         outbound.onSpeechStarted = { [weak self] in
-            Task { @MainActor in self?.setPhase("你在说…") }
+            Task { @MainActor in
+                guard let self else { return }
+                self.setPhase(self.holdingLongSentence ? "长句收音中 · 松手或再点即理顺并翻" : "你在说…")
+                self.noteUserStartedReplying()
+            }
         }
         outbound.onSpeechStopped = { [weak self] in
             Task { @MainActor in if !continuous { self?.setPhase("正在翻成\(lang == "English" ? "英语" : CallLanguage.find(lang).name)给客户…") } }
@@ -1762,16 +1796,240 @@ final class AICallAssistant: ObservableObject {
         add(.note, "已跳过待播出的外语队列")
     }
 
-    /// Doubao-style long-sentence mode: click once to speak freely across pauses
-    /// without being cut off, then click again to organize intent & translate smoothly.
-    func toggleLongSentenceHold() {
-        guard mode == .translate else { return }
-        holdingLongSentence.toggle()
-        outboundSession?.setLongUtteranceHold(holdingLongSentence)
-        if holdingLongSentence {
-            setPhase("长句收音中 · 放心说完再点「理顺并翻」")
+    /// Doubao-style long-sentence mode: supports BOTH press-and-hold (release to organize
+    /// & translate) AND quick click-toggle (hands-free long explanation).
+    func setLongSentenceHold(_ active: Bool) {
+        guard mode == .translate, holdingLongSentence != active else { return }
+        holdingLongSentence = active
+        outboundSession?.setLongUtteranceHold(active)
+        if active {
+            setPhase("长句收音中 · 放心慢慢说，松手或再点即理顺并翻")
         } else {
-            setPhase("正在理顺意思并翻成\(language.name)…")
+            setPhase("正在理顺你的意思并翻成\(language.name)…")
+        }
+    }
+
+    func toggleLongSentenceHold() {
+        setLongSentenceHold(!holdingLongSentence)
+    }
+
+    /// Toggles whether incoming customer speech plays live phrase-by-phrase OR waits
+    /// until the customer finishes speaking and reads out the organized Chinese summary.
+    func setCustomerDigestVoiceMode(_ enabled: Bool) {
+        settings.customerDigestVoiceMode = enabled
+        let activeVoice = enabled && settings.hasOpenAIKey
+        customerDigestVoiceFlag.value = activeVoice
+        if !enabled {
+            customerDigestSpeakTask?.cancel()
+            customerDigestSpeakTask = nil
+        }
+        if mode == .translate {
+            if enabled && !settings.hasOpenAIKey {
+                add(.note, "未配置 OpenAI Key，无法使用「说完汇总念」语音播报，仍保留文字重点卡片")
+            } else {
+                add(.note, enabled
+                    ? "已切到「客户说完汇总念」：对方讲时只出实时字幕，停嘴后直接念理顺后的中文意思"
+                    : "已切回「客户实时边听边翻」：保留停嘴后的中文重点卡片")
+            }
+        }
+    }
+
+    // MARK: Customer Turn-End Auto-Digest ("客户刚说完这段话的意思")
+
+    private func noteCustomerSpeechStarted() {
+        customerTurnSpeaking = true
+        customerTurnTimer?.cancel()
+        customerTurnTimer = nil
+    }
+
+    private func noteCustomerSpeechStopped() {
+        customerTurnSpeaking = false
+        if !customerTurnCaptionIDs.isEmpty {
+            scheduleCustomerTurnDigest()
+        }
+    }
+
+    private func noteCustomerTurnBubble(_ id: UUID) {
+        if !customerTurnCaptionIDs.contains(id) {
+            customerTurnCaptionIDs.append(id)
+        }
+        scheduleCustomerTurnDigest()
+    }
+
+    private func noteUserStartedReplying() {
+        customerTurnTimer?.cancel()
+        customerTurnTimer = nil
+        customerTurnCaptionIDs.removeAll()
+        customerTurnSpeaking = false
+    }
+
+    private func scheduleCustomerTurnDigest() {
+        guard mode == .translate,
+              settings.autoCustomerTurnDigest || customerDigestVoiceFlag.value else { return }
+        customerTurnTimer?.cancel()
+        let idsSnapshot = customerTurnCaptionIDs
+        guard !idsSnapshot.isEmpty else { return }
+        customerTurnTimer = Task { [weak self] in
+            // Wait ~1.15s of quiet after the customer's last sentence — right when it's your turn to reply.
+            try? await Task.sleep(nanoseconds: 1_150_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.mode == .translate, !self.customerTurnSpeaking else { return }
+                let ids = self.customerTurnCaptionIDs
+                guard !ids.isEmpty else { return }
+                self.customerTurnCaptionIDs.removeAll()
+                self.runCustomerTurnDigest(ids: ids, force: false)
+            }
+        }
+    }
+
+    /// Manually summarizes the customer's latest continuous block on demand.
+    func digestLatestCustomerTurnNow() {
+        var ids: [UUID] = []
+        for c in captions.reversed() {
+            if c.speaker == .them {
+                ids.insert(c.id, at: 0)
+            } else if c.speaker == .me || c.speaker == .digest {
+                if !ids.isEmpty { break }
+            }
+        }
+        guard !ids.isEmpty else { return }
+        customerTurnTimer?.cancel()
+        customerTurnCaptionIDs.removeAll()
+        runCustomerTurnDigest(ids: ids, force: true)
+    }
+
+    private func runCustomerTurnDigest(ids: [UUID], force: Bool) {
+        let turnBubbles = ids.compactMap { id in captions.first { $0.id == id && $0.speaker == .them } }
+        guard !turnBubbles.isEmpty else { return }
+
+        let lines: [String] = turnBubbles.compactMap { c in
+            let zh = (c.chinese ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = c.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !zh.isEmpty && !raw.isEmpty { return "\(zh)（原文：\(raw)）" }
+            if !zh.isEmpty { return zh }
+            return raw.isEmpty ? nil : raw
+        }
+        guard !lines.isEmpty else { return }
+
+        let zhOnly = turnBubbles
+            .map { (($0.chinese ?? "").isEmpty ? $0.text : ($0.chinese ?? "")).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let totalChars = zhOnly.reduce(0) { $0 + $1.count }
+        let voiceDigestOn = customerDigestVoiceFlag.value
+
+        // Short 1-sentence utterance (e.g. "OK / Thanks"):
+        // - In live mode: don't spam a digest card unless user manually clicked "总结这段".
+        // - In "customerDigestVoiceMode": speak the clean Chinese directly with zero extra LLM delay!
+        let isSubstantive = (turnBubbles.count >= 2 && totalChars >= 14) || totalChars >= 28
+        if !force && !isSubstantive {
+            if voiceDigestOn, let direct = zhOnly.first, !direct.isEmpty {
+                speakChineseToUser(direct)
+            }
+            return
+        }
+
+        // Gather up to 2 recent non-note turns before this block for pronoun context.
+        let firstIdx = captions.firstIndex { $0.id == turnBubbles.first?.id } ?? captions.count
+        let priorContext = captions.prefix(firstIdx)
+            .filter { $0.speaker == .me || $0.speaker == .them }
+            .suffix(2)
+            .map { c -> String in
+                if c.speaker == .me {
+                    return "我刚才说：\(c.text)" + ((c.translation ?? "").isEmpty ? "" : "（\(c.translation!)）")
+                }
+                return "客户之前说：\((c.chinese ?? "").isEmpty ? c.text : c.chinese!)"
+            }
+            .joined(separator: "\n")
+
+        let currentCallID = callID
+        let turnCount = turnBubbles.count
+        let promptBlock = lines.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+        let contextHeader = priorContext.isEmpty ? "" : "【前两句背景】\n\(priorContext)\n\n"
+        let prompt = """
+        你是一位坐在一旁的中文商务同传助理。客户刚刚一口气说完下面这段话，现在轮到用户接话。
+        请用最直白、精炼的简体中文，把客户刚才连着说的这些碎片整理成一眼看懂的核心意思，输出严格 JSON（不要多余解释）：
+        {
+          "meaning": "1-2句大白话，说清客户这段话真正想表达的意思（保留全部数字、金额、数量、日期、人名，去掉寒暄和绕弯子）",
+          "action_needed": "如果客户在问问题、提要求或等你拍板，用一句话写清他现在在等你回答什么；如果只是陈述无需回答则填 null"
+        }
+        注意：如果语音听写有明显同音错字，请结合原文和上下文还原真实意思。
+
+        \(contextHeader)【客户刚才连着说的内容】
+        \(promptBlock)
+        """
+
+        customerDigestTask?.cancel()
+        isDigestingCustomerTurn = true
+        customerDigestTask = Task { [weak self] in
+            let reply = try? await Self.chatFast(prompt)
+            await MainActor.run {
+                guard let self else { return }
+                self.isDigestingCustomerTurn = false
+                guard self.callID == currentCallID,
+                      let reply,
+                      let digest = CustomerTurnDigest.parse(from: reply, turnCount: turnCount) else {
+                    // If voice-digest mode was on and LLM failed, still read out the Chinese fallback.
+                    if voiceDigestOn {
+                        self.speakChineseToUser(zhOnly.joined(separator: "，"))
+                    }
+                    return
+                }
+                self.latestCustomerDigest = digest
+                // Also append an inline highlight card in the chat stream so it's visible in context & saved in history.
+                var inline = AICaption(speaker: .digest, text: digest.meaning, chinese: digest.actionNeeded)
+                inline.timestamp = digest.updatedAt
+                self.captions.append(inline)
+                if self.captions.count > 300 { self.captions.removeFirst(self.captions.count - 300) }
+                if voiceDigestOn {
+                    let spoken = digest.actionNeeded.map { "\(digest.meaning)。他在等你回复：\($0)" } ?? digest.meaning
+                    self.speakChineseToUser(spoken)
+                }
+            }
+        }
+    }
+
+    /// Streams crisp natural Chinese TTS to the user's Mac speaker/headset for the
+    /// organized customer turn summary when "说完汇总念" mode is active.
+    private func speakChineseToUser(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, settings.hasOpenAIKey,
+              let url = URL(string: settings.trimmedBase + "/v1/audio/speech") else { return }
+        customerDigestSpeakTask?.cancel()
+        let key = settings.apiKey
+        let voice = settings.voice
+        let audioRef = audio
+        customerDigestSpeakTask = Task {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 15
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: [
+                "model": "gpt-4o-mini-tts",
+                "voice": voice,
+                "input": trimmed,
+                "response_format": "pcm",
+                "instructions": "Speak naturally, clearly, and slightly briskly in Simplified Mandarin Chinese like a helpful human interpreter whispering the takeaway to your colleague on a live phone call.",
+            ])
+            do {
+                let (bytes, resp) = try await URLSession.shared.bytes(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+                var buf = Data()
+                buf.reserveCapacity(4_096)
+                for try await b in bytes {
+                    if Task.isCancelled { return }
+                    buf.append(b)
+                    if buf.count >= 3_840 {
+                        audioRef?.playAssistant(buf)
+                        buf.removeAll(keepingCapacity: true)
+                    }
+                }
+                if buf.count >= 2 {
+                    if buf.count % 2 == 1 { buf.removeLast() }
+                    audioRef?.playAssistant(buf)
+                }
+            } catch {}
         }
     }
 
@@ -2004,6 +2262,10 @@ final class AICallAssistant: ObservableObject {
             liveSummary = nil
             summary = nil
             summaryError = nil
+            latestCustomerDigest = nil
+            isDigestingCustomerTurn = false
+            customerTurnCaptionIDs.removeAll()
+            customerTurnSpeaking = false
             settledTurnsSinceSummary = 0
             lastSummaryAt = .distantPast
             autoDetectedOnce = false
@@ -2198,7 +2460,7 @@ final class AICallAssistant: ObservableObject {
     }
 
     static func transcriptText(for record: AICallRecord, maxLines: Int = 80) -> String {
-        let relevant = record.lines.filter { $0.who != "提示" }.suffix(maxLines)
+        let relevant = record.lines.filter { $0.who != "提示" && $0.who != "客户重点" }.suffix(maxLines)
         return relevant.compactMap { l -> String? in
             switch l.who {
             case "对方":
@@ -2272,6 +2534,15 @@ final class AICallAssistant: ObservableObject {
         audio?.setDirectMicPassthrough(false)
         directMicPassthrough = false
         holdingLongSentence = false
+        customerTurnTimer?.cancel()
+        customerTurnTimer = nil
+        customerDigestTask?.cancel()
+        customerDigestTask = nil
+        customerDigestSpeakTask?.cancel()
+        customerDigestSpeakTask = nil
+        customerTurnCaptionIDs.removeAll()
+        customerTurnSpeaking = false
+        isDigestingCustomerTurn = false
         for key in Array(drafts.keys) { closeDraft(key) }
         inboundAwaitingChinese.removeAll()
         outboundAwaitingTranslation.removeAll()
@@ -2365,6 +2636,7 @@ final class AICallAssistant: ObservableObject {
         drafts[key] = captions[target].id
     }
 
+    @discardableResult
     private func settle(
         _ key: String,
         _ speaker: AICaption.Speaker,
@@ -2372,7 +2644,7 @@ final class AICallAssistant: ObservableObject {
         outboundTranslation: Bool = false,
         _ text: String,
         translate: Bool = false
-    ) {
+    ) -> UUID? {
         let resolvedID: UUID?
         if let draftID = drafts.removeValue(forKey: key) {
             resolvedID = draftID
@@ -2384,7 +2656,9 @@ final class AICallAssistant: ObservableObject {
             resolvedID = nil
         }
 
+        let affectedID: UUID?
         if let id = resolvedID, let i = index(of: id) {
+            affectedID = id
             if chinese {
                 captions[i].chinese = text
                 inboundAwaitingChinese.removeAll { $0 == id }
@@ -2401,18 +2675,22 @@ final class AICallAssistant: ObservableObject {
         } else if chinese {
             let item = AICaption(speaker: speaker, text: "", chinese: text)
             captions.append(item)
+            affectedID = item.id
         } else if outboundTranslation {
             let item = AICaption(speaker: speaker, text: "", translation: text)
             captions.append(item)
+            affectedID = item.id
         } else {
             // Source speech completed without prior deltas (e.g. Deepgram or fast Realtime)
             if (speaker == .them || speaker == .me), mode == .translate,
                let i = captions.lastIndex(where: { $0.speaker == speaker && $0.text.isEmpty }),
                i >= captions.count - 2 {
                 captions[i].text = text
+                affectedID = captions[i].id
             } else {
                 let item = AICaption(speaker: speaker, text: text)
                 captions.append(item)
+                affectedID = item.id
                 if captions.count > 300 { captions.removeFirst(captions.count - 300) }
                 if speaker == .them && mode == .translate { inboundAwaitingChinese.append(item.id) }
                 if speaker == .me && mode == .translate { outboundAwaitingTranslation.append(item.id) }
@@ -2424,9 +2702,10 @@ final class AICallAssistant: ObservableObject {
         if inboundAwaitingChinese.count > 6 { inboundAwaitingChinese.removeFirst() }
         if outboundAwaitingTranslation.count > 6 { outboundAwaitingTranslation.removeFirst() }
 
-        if speaker != .note, (chinese || key == "out.heard" || key == "ag.heard" || key == "ag.said") {
+        if speaker != .note && speaker != .digest, (chinese || key == "out.heard" || key == "ag.heard" || key == "ag.said") {
             maybeTriggerRollingSummary()
         }
+        return affectedID
     }
 
     private func closeDraft(_ key: String) {
@@ -2457,6 +2736,16 @@ final class AICallAssistant: ObservableObject {
     // MARK: Text model helper
 
     static func chat(_ prompt: String) async throws -> String {
+        try await chatWithModel(prompt, preferFast: false)
+    }
+
+    /// Ultra-low-latency text call (uses `cascadeMTModel` e.g. `gpt-5.4-nano`)
+    /// for instant turn-end customer monologue digests.
+    static func chatFast(_ prompt: String) async throws -> String {
+        try await chatWithModel(prompt, preferFast: true)
+    }
+
+    private static func chatWithModel(_ prompt: String, preferFast: Bool) async throws -> String {
         let settings = AICallSettings.shared
         if settings.usesGemini {
             return try await GeminiLiveSession.generate(
@@ -2465,16 +2754,25 @@ final class AICallAssistant: ObservableObject {
                 prompt: prompt
             )
         }
-        guard let url = URL(string: settings.trimmedBase + "/v1/chat/completions") else {
+        let fastBase = settings.cascadeMTBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fastKey = settings.cascadeMTKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let useCustomFast = preferFast && !fastBase.isEmpty
+        var base = useCustomFast ? fastBase : settings.trimmedBase
+        while base.hasSuffix("/") { base.removeLast() }
+        if base.hasSuffix("/v1") { base.removeLast(3) }
+        let key = (useCustomFast && !fastKey.isEmpty) ? fastKey : settings.apiKey
+        let fastModel = settings.cascadeMTModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = (preferFast && !fastModel.isEmpty) ? fastModel : settings.textModel
+        guard let url = URL(string: base + "/v1/chat/completions") else {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 30
+        request.timeoutInterval = preferFast ? 15 : 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(settings.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": settings.textModel,
+            "model": model,
             "messages": [["role": "user", "content": prompt]],
         ])
         let (data, response) = try await URLSession.shared.data(for: request)

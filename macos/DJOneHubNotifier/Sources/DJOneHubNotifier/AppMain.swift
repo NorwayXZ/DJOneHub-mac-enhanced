@@ -144,6 +144,12 @@ enum SelfTest {
         let gmSample = Data(#"{"models":[{"name":"models/gemini-3.8-live","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}]}"#.utf8)
         let gmParsed = AIModelCatalog.parseGeminiModels(gmSample)
         precondition(gmParsed.live == ["gemini-3.8-live"] && gmParsed.text == ["gemini-2.5-flash"])
+        let digestParsed = CustomerTurnDigest.parse(
+            from: #"```json\n{"meaning":"希望周二先发500件，单价按$12算","action_needed":"确认周二能否发出"}\n```"#,
+            turnCount: 3
+        )
+        precondition(digestParsed?.meaning == "希望周二先发500件，单价按$12算")
+        precondition(digestParsed?.actionNeeded == "确认周二能否发出" && digestParsed?.turnCount == 3)
         print("DJOneHubNotifier self-test passed")
     }
 }

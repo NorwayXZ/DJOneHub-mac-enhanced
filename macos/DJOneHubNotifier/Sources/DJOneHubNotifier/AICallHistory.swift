@@ -115,6 +115,42 @@ struct StructuredCallSummary: Codable, Equatable {
     }
 }
 
+/// Fast per-turn digest generated right after the customer finishes a multi-sentence
+/// monologue, so you immediately see what they really meant and what they want you to answer.
+struct CustomerTurnDigest: Codable, Equatable {
+    var meaning: String
+    var actionNeeded: String?
+    var turnCount: Int
+    var updatedAt: Date
+
+    static func parse(from raw: String, turnCount: Int, updatedAt: Date = Date()) -> CustomerTurnDigest? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let start = trimmed.firstIndex(of: "{"), let end = trimmed.lastIndex(of: "}"), start < end {
+            let slice = String(trimmed[start ... end])
+            if let data = slice.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let meaning = ((obj["meaning"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawAction = ((obj["action_needed"] as? String) ?? (obj["actionNeeded"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let action: String? = (rawAction.isEmpty || rawAction.lowercased() == "null" || rawAction == "无")
+                    ? nil : rawAction
+                if !meaning.isEmpty {
+                    return CustomerTurnDigest(meaning: meaning, actionNeeded: action, turnCount: turnCount, updatedAt: updatedAt)
+                }
+            }
+        }
+        // Plain-text fallback
+        let cleaned = trimmed
+            .replacingOccurrences(of: "```json", with: "")
+            .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return CustomerTurnDigest(meaning: cleaned, actionNeeded: nil, turnCount: turnCount, updatedAt: updatedAt)
+    }
+}
+
 // MARK: - Record model (backward-compatible with existing ai-calls/*.json)
 
 /// One AI-assisted call kept after hang-up: bilingual chat log + structured summary.
@@ -167,6 +203,7 @@ extension AICaption.Speaker {
         case .me: return "我"
         case .ai: return "AI"
         case .note: return "提示"
+        case .digest: return "客户重点"
         }
     }
 }
@@ -283,6 +320,9 @@ enum AICallHistory {
             let stamp = line.timestamp.map { "[\(tf.string(from: $0))] " } ?? ""
             if line.who == "提示" {
                 logLines.append("- _\(stamp)\(line.text)_")
+            } else if line.who == "客户重点" {
+                let act = (line.chinese ?? "").isEmpty ? "" : "\n  > 需要回复：\(line.chinese!)"
+                logLines.append("- **💡 \(stamp)客户这段核心意思**：\(line.text)\(act)")
             } else if line.who == "对方" {
                 if let zh = line.chinese, !zh.isEmpty {
                     logLines.append("- **\(stamp)对方**：\(zh)" + (line.text.isEmpty ? "" : "\n  > 原文：\(line.text)"))
@@ -450,6 +490,102 @@ struct StructuredSummaryCard: View {
     }
 }
 
+/// Pinned card at the top of the right sidebar showing what the customer's
+/// latest continuous monologue actually meant and what they want you to answer.
+struct CustomerTurnDigestCard: View {
+    let digest: CustomerTurnDigest?
+    let isUpdating: Bool
+    let voiceMode: Bool
+    var onSummarizeNow: (() -> Void)? = nil
+
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Label("客户刚说完这段", systemImage: "lightbulb.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.orange)
+                if isUpdating {
+                    ProgressView().controlSize(.mini)
+                    Text("提炼中…").font(.caption2).foregroundStyle(.secondary)
+                } else if let d = digest {
+                    Text(Self.timeFmt.string(from: d.updatedAt))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if d.turnCount > 1 {
+                        Text("合并 \(d.turnCount) 句")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+                    }
+                }
+                Spacer()
+                if let onSummarizeNow {
+                    Button {
+                        onSummarizeNow()
+                    } label: {
+                        Text("总结这段")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(isUpdating)
+                }
+            }
+
+            if let d = digest {
+                Text(AICallHistory.highlightKeyFacts(d.meaning))
+                    .font(.callout.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                if let act = d.actionNeeded, !act.isEmpty {
+                    HStack(alignment: .top, spacing: 5) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(PhoneStyle.green)
+                            .padding(.top, 2)
+                        Text("等你回复：\(act)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PhoneStyle.green)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(PhoneStyle.green.opacity(0.12))
+                    )
+                }
+            } else {
+                Text(voiceMode
+                     ? "已开启「说完汇总念」：客户说完停嘴后，这里会立刻提炼核心意思并念中文给你听。"
+                     : "客户一口气说多句、刚停嘴轮到你接话时，这里会自动把这段话理顺成一句话重点。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .textSelection(.enabled)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.orange.opacity(0.085))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.9)
+                )
+        )
+    }
+}
+
 /// Phone-style symmetric bilingual chat bubble for call logs.
 struct CallChatBubble: View {
     let who: String
@@ -479,6 +615,50 @@ struct CallChatBubble: View {
                     .background(Capsule().fill(Color.primary.opacity(0.06)))
                 Spacer(minLength: 12)
             }
+            .padding(.vertical, 2)
+        } else if who == "客户重点" {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "lightbulb.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Text("客户刚才这段话的意思")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.orange)
+                    if let timestamp {
+                        Text(Self.timeFmt.string(from: timestamp))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                Text(AICallHistory.highlightKeyFacts(text))
+                    .font(.callout.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                if let action = chinese, !action.isEmpty {
+                    HStack(alignment: .top, spacing: 4) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(PhoneStyle.green)
+                            .padding(.top, 2)
+                        Text("等你回复：\(action)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PhoneStyle.green)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.orange.opacity(0.10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.8)
+                    )
+            )
+            .textSelection(.enabled)
             .padding(.vertical, 2)
         } else {
             HStack(alignment: .bottom, spacing: 8) {

@@ -261,9 +261,18 @@ struct AICallWorkspaceView: View {
                         )
                 )
 
-                // RIGHT: Live rolling business summary + previous call brief
+                // RIGHT: Pinned customer turn-end digest + live rolling business summary + previous call brief
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
+                        if ai.mode == .translate && (aiSettings.autoCustomerTurnDigest || aiSettings.customerDigestVoiceMode || ai.latestCustomerDigest != nil) {
+                            CustomerTurnDigestCard(
+                                digest: ai.latestCustomerDigest,
+                                isUpdating: ai.isDigestingCustomerTurn,
+                                voiceMode: aiSettings.customerDigestVoiceMode,
+                                onSummarizeNow: { ai.digestLatestCustomerTurnNow() }
+                            )
+                        }
+
                         StructuredSummaryCard(
                             summary: ai.liveSummary,
                             fallbackText: ai.summary,
@@ -371,19 +380,26 @@ struct AICallWorkspaceView: View {
                     .controlSize(.small)
                     .help("点开后直接把你的原声传给客户（例如直接说 Yes/OK 或报英文拼写），再点一次恢复同传")
 
+                    // Doubao-style smart long-sentence button: BOTH press-and-hold AND tap-to-toggle!
+                    LongSentenceHoldButton(
+                        isHolding: ai.holdingLongSentence,
+                        onSetHold: { ai.setLongSentenceHold($0) }
+                    )
+
+                    // Customer turn-end voice digest mode toggle
                     Button {
-                        ai.toggleLongSentenceHold()
+                        ai.setCustomerDigestVoiceMode(!aiSettings.customerDigestVoiceMode)
                     } label: {
-                        Label(ai.holdingLongSentence ? "说完·理顺并翻" : "说长句",
-                              systemImage: ai.holdingLongSentence ? "paperplane.fill" : "text.bubble")
+                        Label(aiSettings.customerDigestVoiceMode ? "客户说完汇总念" : "客户实时翻",
+                              systemImage: aiSettings.customerDigestVoiceMode ? "lightbulb.fill" : "ear.and.waveform")
                             .font(.caption)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ai.holdingLongSentence ? .orange : Color.accentColor.opacity(0.85))
+                    .buttonStyle(.bordered)
+                    .tint(aiSettings.customerDigestVoiceMode ? .orange : .secondary)
                     .controlSize(.small)
-                    .help(ai.holdingLongSentence
-                          ? "长句收音中：放心慢慢说完、停顿也不打断，说完点这里先理顺意思再翻给客户"
-                          : "像豆包输入法一样：点一下开始说长段话（不中途切句），说完再点一次先理顺意思再整段翻")
+                    .help(aiSettings.customerDigestVoiceMode
+                          ? "当前：客户说话时只出字幕，停嘴后直接念理顺后的中文核心意思；点此切回实时边听边翻"
+                          : "当前：客户说话时实时翻中文，停嘴后弹出「核心意思」卡片；点此可改成等客户说完再整段念中文")
 
                     Button {
                         ai.clearOutboundQueue()
@@ -1212,6 +1228,12 @@ struct AICallSettingsCard: View {
             Toggle("通话中自动滚动更新「实时谈话概要」（防忘掉前面聊的内容）", isOn: $aiSettings.autoLiveSummary)
                 .font(.callout)
 
+            Toggle("客户说完一整段自动弹出「核心意思」卡片（轮到你接话时一眼看懂）", isOn: $aiSettings.autoCustomerTurnDigest)
+                .font(.callout)
+
+            Toggle("客户说完再整段念中文给我（客户讲时先出字幕，停嘴后播理顺后的汇总）", isOn: $aiSettings.customerDigestVoiceMode)
+                .font(.callout)
+
             Toggle("新号码开头自动识别客户语言（识别一次即锁定，不中途乱跳）", isOn: $aiSettings.autoDetectLanguage)
                 .font(.callout)
 
@@ -1339,6 +1361,74 @@ struct AICallSettingsCard: View {
                 .frame(width: 92, alignment: .leading)
             content()
         }
+    }
+}
+
+/// Smart Doubao-style button:
+/// - Press & hold (> 0.35s) while speaking a long rambling thought, then release to organize & translate.
+/// - Quick click (< 0.35s) locks hands-free long-sentence mode; click again when done to organize & translate.
+private struct LongSentenceHoldButton: View {
+    let isHolding: Bool
+    let onSetHold: (Bool) -> Void
+
+    @State private var pressStartedAt: Date?
+    @State private var startedOnThisPress = false
+
+    var body: some View {
+        let isActivelyPressed = pressStartedAt != nil
+        let labelText: String = {
+            if isHolding {
+                return (isActivelyPressed && startedOnThisPress) ? "松手·理顺并翻" : "说完·理顺并翻"
+            }
+            return "按住/点说长句"
+        }()
+        HStack(spacing: 4) {
+            Image(systemName: isHolding ? "paperplane.fill" : "text.bubble")
+                .font(.caption)
+            Text(labelText)
+                .font(.caption.weight(.medium))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isHolding ? Color.orange : Color.accentColor.opacity(0.88))
+        )
+        .scaleEffect(isActivelyPressed ? 0.97 : 1.0)
+        .animation(.easeOut(duration: 0.1), value: isActivelyPressed)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard pressStartedAt == nil else { return }
+                    pressStartedAt = Date()
+                    if !isHolding {
+                        startedOnThisPress = true
+                        onSetHold(true)
+                    } else {
+                        startedOnThisPress = false
+                    }
+                }
+                .onEnded { _ in
+                    let duration = pressStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+                    pressStartedAt = nil
+                    if startedOnThisPress {
+                        // Held down while talking (> 0.35s): release immediately finalizes & translates!
+                        // Quick click (< 0.35s): stay locked in hands-free long-sentence mode until next click.
+                        if duration >= 0.35 {
+                            onSetHold(false)
+                        }
+                    } else {
+                        // Was already locked in long-sentence mode: this click finishes & translates!
+                        onSetHold(false)
+                    }
+                    startedOnThisPress = false
+                }
+        )
+        .help(isHolding
+              ? "长句收音中：放心慢慢说完、停顿也不打断；松手或再点一下立即理顺意思并翻给客户"
+              : "像豆包输入法一样：按住说话松手即理顺翻译，或轻点一下双手解放说完再点发送")
     }
 }
 
