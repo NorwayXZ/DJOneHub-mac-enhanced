@@ -161,7 +161,7 @@ struct AICallPanel: View {
                         .foregroundStyle(.secondary)
                 }
             } else if ai.pendingTranslate {
-                Label("接通后自动开启 AI 同声传译（客户语言：\(ai.language.name)）", systemImage: "waveform")
+                Label("接通后自动开启 AI 同声传译\(aiSettings.autoPickupGreeting ? " · 秒打招呼" : "")（客户语言：\(ai.language.name)）", systemImage: "waveform")
                     .font(.caption)
                     .foregroundStyle(PhoneStyle.green)
                     .padding(.horizontal, 12)
@@ -582,6 +582,7 @@ struct AICallSettingsCard: View {
     @State private var testingSoniox = false
     @State private var fishActionBusy = false
     @State private var fishActionMessage: String?
+    @State private var fishOfferFreeSwitch = false
     @State private var showingHistory = false
     @State private var showDeepgram = false
     @State private var showExtras = false
@@ -1086,11 +1087,23 @@ struct AICallSettingsCard: View {
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     } else if let msg = fishActionMessage {
-                        Text(msg)
-                            .font(.caption)
-                            .foregroundStyle(msg.hasPrefix("✓") ? PhoneStyle.green : (msg.hasPrefix("✕") ? .orange : .secondary))
+                        HStack(spacing: 8) {
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundStyle(msg.hasPrefix("✓") ? PhoneStyle.green : (msg.hasPrefix("✕") ? .orange : .secondary))
+                            if fishOfferFreeSwitch && aiSettings.fishModel != FishAudioService.freeFallbackModel {
+                                Button("改用免费版 s2.1-pro-free") {
+                                    aiSettings.fishModel = FishAudioService.freeFallbackModel
+                                    fishOfferFreeSwitch = false
+                                    fishActionMessage = "✓ 已切换到免费版 s2.1-pro-free，后续通话直接用你的克隆音色发声！"
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(PhoneStyle.green)
+                                .controlSize(.mini)
+                            }
+                        }
                     } else {
-                        Text("左右声道自动分工：你说话翻成外语给客户时用【你的克隆音色】，客户说话翻成中文给你听时继续用【普通标准音色】，不会听见自己跟自己说话。")
+                        Text("左右声道自动分工：你说中文翻给客户听用【你的克隆音色】，客户说话翻给你听用【普通标准音色】。提示：s2.1-pro 需在 fish.audio 充按量余额，暂时没充可直接选 s2.1-pro-free 免费用，通话时余额不足也会自动切免费版或 OpenAI 兜底，绝不让客户听静音。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1166,6 +1179,7 @@ struct AICallSettingsCard: View {
 
     private func previewClonedVoiceInEnglish() {
         fishActionBusy = true
+        fishOfferFreeSwitch = false
         fishActionMessage = "正在用你的声音合成一句地道英文试听…"
         let key = aiSettings.fishKey
         let model = aiSettings.fishModel
@@ -1177,14 +1191,19 @@ struct AICallSettingsCard: View {
         Task {
             defer { fishActionBusy = false }
             do {
-                let pcm = try await FishAudioService.synthesizePCM24k(
+                let res = try await FishAudioService.synthesizePCM24kWithFallback(
                     key: key,
                     model: model,
                     voiceID: voiceID,
                     text: sample
                 )
-                try voiceRecorder.playPreviewPCM24k(pcm)
-                fishActionMessage = "✓ 正在播放你本人音色的英文试听（\(model)）"
+                try voiceRecorder.playPreviewPCM24k(res.pcm24k)
+                if res.fellBackToFree {
+                    fishOfferFreeSwitch = true
+                    fishActionMessage = "✓ 已用免费版 \(res.effectiveModel) 播放你的声音试听（\(model) 余额不足，点右侧直接切免费版，或去 fish.audio 充值）"
+                } else {
+                    fishActionMessage = "✓ 正在播放你本人音色的英文试听（\(res.effectiveModel)）"
+                }
             } catch {
                 fishActionMessage = "✕ \(error.localizedDescription)"
             }
@@ -1512,6 +1531,15 @@ struct AICallSettingsCard: View {
                 .padding(.leading, 102)
 
             Divider().padding(.vertical, 2)
+
+            Toggle("接通瞬间自动向客户打一声招呼（响铃时提前用你的音色合成，接通 0 延迟播出，消除冷场）", isOn: $aiSettings.autoPickupGreeting)
+                .font(.callout)
+            if aiSettings.autoPickupGreeting {
+                row("接通开场白") {
+                    TextField("留空自动按语种说 Hello! / もしもし!，也可自定义如 Hi, this is Wei!", text: $aiSettings.pickupGreetingText)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
 
             Toggle("通话中自动滚动更新「实时谈话概要」（防忘掉前面聊的内容）", isOn: $aiSettings.autoLiveSummary)
                 .font(.callout)

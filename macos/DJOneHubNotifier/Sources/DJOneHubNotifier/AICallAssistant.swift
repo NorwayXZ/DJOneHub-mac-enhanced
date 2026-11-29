@@ -65,6 +65,11 @@ final class AICallSettings: ObservableObject {
     /// Auto-detect caller language at the start of a call. Off by default so
     /// accented English doesn't unexpectedly flip mid-call.
     @AppStorage("ai.autoDetectLanguage") var autoDetectLanguage = false
+    /// Automatically play a pre-synthesized short greeting ("Hello!" etc.) in your
+    /// active outbound voice the instant the call connects — eliminating pickup dead air.
+    @AppStorage("ai.autoPickupGreeting") var autoPickupGreeting = true
+    /// Optional custom pickup greeting text; empty uses the smart default per language.
+    @AppStorage("ai.pickupGreetingText") var pickupGreetingText = ""
     /// Custom call vocabulary, names, company/product terms, or accent hints
     /// injected into both ASR (`transcription.prompt` / Deepgram `keyterm`) and interpreter prompts.
     @AppStorage("ai.glossary") var glossary = ""
@@ -771,6 +776,30 @@ struct CallLanguage: Identifiable, Hashable {
         return codes[id] ?? "en"
     }
 
+    /// Natural, crisp ~0.5 s pickup greeting in the customer's language so they
+    /// immediately hear a live human voice when answering instead of dead air.
+    var defaultPickupGreeting: String {
+        switch id {
+        case "Japanese": return "もしもし！"
+        case "Korean": return "여보세요!"
+        case "German": return "Hallo!"
+        case "French": return "Allô !"
+        case "Spanish": return "¡Hola!"
+        case "Italian": return "Pronto!"
+        case "Portuguese": return "Alô!"
+        case "Russian": return "Алло!"
+        case "Arabic": return "ألو!"
+        case "Cantonese": return "喂，你好！"
+        case "Mandarin Chinese": return "喂，你好！"
+        default: return "Hello!"
+        }
+    }
+
+    func resolvedPickupGreeting(custom: String) -> String {
+        let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? defaultPickupGreeting : trimmed
+    }
+
     static func byScript(_ text: String) -> CallLanguage? {
         var counts: [String: Int] = [:]
         for u in text.unicodeScalars {
@@ -1440,6 +1469,21 @@ final class AICallAssistant: ObservableObject {
     private var webrtcUnavailable = false
     private var simultaneousUnavailable = false
 
+    private struct PrewarmedGreeting {
+        let callID: String
+        let languageID: String
+        let text: String
+        let pcm8k: Data
+        let usedClonedVoice: Bool
+        let fishFallbackModel: String?
+        let fishFallbackNotice: String?
+    }
+
+    private var prewarmedGreeting: PrewarmedGreeting?
+    private var prewarmGreetingTask: Task<Void, Never>?
+    private var greetedCallIDs: Set<String> = []
+    private var anySpeechObserved = false
+
     func loadPreviousCall(for number: String?, excludingID: String? = nil) {
         previousCall = AICallHistory.latestRecord(matchingNumber: number, excludingID: excludingID)
     }
@@ -1772,11 +1816,147 @@ final class AICallAssistant: ObservableObject {
         let lang = preferredLanguage ?? CallLanguage.preferred(for: number)
         warmInterpreter = makeInterpreter(language: lang.id, callID: callID)
         AICallLog.write("timing: prewarming interpreter (\(lang.id), engine=\(desiredEngineKey()))")
+        prewarmNetworkAndGreeting(callID: callID, language: lang)
     }
 
     private func dropWarmInterpreter() {
         warmInterpreter?.close()
         warmInterpreter = nil
+        prewarmGreetingTask?.cancel()
+        prewarmGreetingTask = nil
+        prewarmedGreeting = nil
+    }
+
+    /// Runs while the phone is still ringing:
+    /// 1. Warms the MT HTTP/2 TLS connection pool (`GET /v1/models`, zero token cost) so turn #1
+    ///    skips the ~1.5-2.0 s cold DNS+TCP+TLS handshake penalty.
+    /// 2. Pre-synthesizes a crisp pickup greeting ("Hello!" etc.) in the user's exact outbound voice
+    ///    so the instant UAC connects, the customer hears your voice with 0 ms AI latency!
+    private func prewarmNetworkAndGreeting(callID: String, language: CallLanguage) {
+        prewarmGreetingTask?.cancel()
+        prewarmedGreeting = nil
+        guard !settings.usesGemini else { return }
+
+        let openAIBase = settings.trimmedBase
+        let openAIKey = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let openAIVoice = settings.voice
+        let customMTBase = settings.cascadeMTBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customMTKey = settings.cascadeMTKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mtBaseRaw = customMTBase.isEmpty ? openAIBase : customMTBase
+        var mtBase = mtBaseRaw
+        while mtBase.hasSuffix("/") { mtBase.removeLast() }
+        if mtBase.hasSuffix("/v1") { mtBase.removeLast(3) }
+        let mtKey = customMTKey.isEmpty ? openAIKey : customMTKey
+
+        let wantGreeting = settings.autoPickupGreeting
+        let greetingText = language.resolvedPickupGreeting(custom: settings.pickupGreetingText)
+        let useFish = settings.isFishVoiceCloneReady
+        let fishKey = settings.fishKey
+        let fishModel = settings.fishModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "s2.1-pro" : settings.fishModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fishVoiceID = settings.fishVoiceID
+        let langID = language.id
+
+        prewarmGreetingTask = Task { [weak self] in
+            // 1. Warm the MT HTTPS/HTTP2 socket in the background (free GET /v1/models).
+            if !mtKey.isEmpty, let warmURL = URL(string: "\(mtBase)/v1/models") {
+                Task.detached(priority: .utility) {
+                    var req = URLRequest(url: warmURL)
+                    req.timeoutInterval = 4
+                    req.setValue("Bearer \(mtKey)", forHTTPHeaderField: "Authorization")
+                    _ = try? await URLSession.shared.data(for: req)
+                }
+            }
+            guard wantGreeting, !Task.isCancelled else { return }
+
+            let t0 = Date()
+            var pcm24: Data?
+            var usedClone = false
+            var fishFallbackModel: String?
+            var fishFallbackNotice: String?
+
+            if useFish {
+                do {
+                    let res = try await FishAudioService.synthesizePCM24kWithFallback(
+                        key: fishKey,
+                        model: fishModel,
+                        voiceID: fishVoiceID,
+                        text: greetingText
+                    )
+                    pcm24 = res.pcm24k
+                    usedClone = true
+                    if res.fellBackToFree {
+                        fishFallbackModel = res.effectiveModel
+                        fishFallbackNotice = "Fish Audio（\(fishModel)）余额不足，本通电话已自动切到免费版 \(res.effectiveModel) 继续用你的音色发声（如需正式版请到 fish.audio 充值按量余额）"
+                    }
+                } catch {
+                    AICallLog.write("prewarm greeting fish failed: \(error.localizedDescription)")
+                }
+            }
+            if pcm24 == nil, !openAIKey.isEmpty, let url = URL(string: "\(openAIBase)/v1/audio/speech") {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 12
+                req.setValue("Bearer \(openAIKey)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: [
+                    "model": "gpt-4o-mini-tts",
+                    "voice": openAIVoice,
+                    "input": greetingText,
+                    "response_format": "pcm",
+                    "instructions": "Say this brief phone pickup greeting warmly, naturally, and briskly like a real person whose call just connected.",
+                ])
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   data.count >= 64 {
+                    pcm24 = data
+                    usedClone = false
+                }
+            }
+            guard !Task.isCancelled, let pcm24, pcm24.count >= 64 else { return }
+            let pcm8k = PhoneDecimator().process(pcm24)
+            guard !pcm8k.isEmpty else { return }
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            AICallLog.write("timing: prewarmed pickup greeting (\"\(greetingText)\", \(pcm8k.count) B, +\(ms) ms, clone=\(usedClone), fishFallback=\(fishFallbackModel ?? "none"))")
+
+            await MainActor.run {
+                guard let self, !Task.isCancelled else { return }
+                let built = PrewarmedGreeting(
+                    callID: callID,
+                    languageID: langID,
+                    text: greetingText,
+                    pcm8k: pcm8k,
+                    usedClonedVoice: usedClone,
+                    fishFallbackModel: fishFallbackModel,
+                    fishFallbackNotice: fishFallbackNotice
+                )
+                self.prewarmedGreeting = built
+                if let fb = fishFallbackModel {
+                    (self.warmInterpreter?.outbound as? FastCascadeSession)?.setFishModelOverride(fb)
+                    (self.outboundSession as? FastCascadeSession)?.setFishModelOverride(fb)
+                }
+            }
+        }
+    }
+
+    /// Generates a gentle ~100 ms two-tone chime (24 kHz mono PCM16) played ONLY on
+    /// the user's Mac speaker the instant call audio & AI go live, so you immediately
+    /// know the customer has picked up and you can start speaking.
+    static func makeReadyChimePCM24k() -> Data {
+        let sr = 24_000.0
+        let totalSamples = Int(sr * 0.11) // 110 ms
+        let split = totalSamples / 2
+        var samples = [Int16](repeating: 0, count: totalSamples)
+        for i in 0 ..< totalSamples {
+            let freq = i < split ? 880.0 : 1_318.51 // A5 -> E6 gentle pleasant fifth
+            let localIdx = i < split ? i : (i - split)
+            let localLen = i < split ? split : (totalSamples - split)
+            let env = sin(.pi * Double(localIdx) / Double(max(1, localLen)))
+            let amp = 0.08 * env
+            let v = sin(2.0 * .pi * freq * Double(i) / sr) * amp
+            samples[i] = Int16(max(-32_767, min(32_767, v * 32_767.0))).littleEndian
+        }
+        return samples.withUnsafeBytes { Data($0) }
     }
 
     func startTranslate(callID: String, number: String?, audio: VoiceAudioService) {
@@ -1816,6 +1996,7 @@ final class AICallAssistant: ObservableObject {
             if !digestVoice.value { audio?.playAssistant(pcm) }
         }
         inbound.onSpeechStarted = { [weak self] in Task { @MainActor in
+            self?.anySpeechObserved = true
             self?.setPhase("客户正在说…")
             self?.noteCustomerSpeechStarted()
         } }
@@ -1850,6 +2031,7 @@ final class AICallAssistant: ObservableObject {
         outbound.onSpeechStarted = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
+                self.anySpeechObserved = true
                 self.setPhase(self.holdingLongSentence ? "长句收音中 · 松手或再点即理顺并翻" : "你在说…")
                 self.noteUserStartedReplying()
             }
@@ -1876,6 +2058,11 @@ final class AICallAssistant: ObservableObject {
             s.onError = { [weak self] e in Task { @MainActor in
                 self?.handleEngineError(e, failedEngine: engineKey)
             } }
+            if let cascade = s as? FastCascadeSession {
+                cascade.onWarning = { [weak self] msg in Task { @MainActor in
+                    self?.add(.note, msg)
+                } }
+            }
         }
 
         // Caller (8 kHz cellular) -> inbound
@@ -1915,7 +2102,69 @@ final class AICallAssistant: ObservableObject {
         usedModes.insert(pair.label)
         interpreterPair = pair
         updateTranslateStatus()
-        setPhase("待命 · 直接对话")
+        setPhase("已接通 · 请直接说话")
+
+        // Apply any Fish 402 -> free fallback already detected during ringing so turn #1
+        // skips a redundant 402 round-trip.
+        if let pre = prewarmedGreeting, pre.callID == callID, let fb = pre.fishFallbackModel {
+            (outbound as? FastCascadeSession)?.setFishModelOverride(fb)
+            if let notice = pre.fishFallbackNotice {
+                add(.note, notice)
+            }
+        }
+
+        // First activation for this call: play subtle local ready chime AND immediately
+        // push the pre-synthesized pickup greeting onto the phone line (0 ms AI wait!).
+        if !greetedCallIDs.contains(callID) {
+            greetedCallIDs.insert(callID)
+            anySpeechObserved = false
+            audio.playAssistant(Self.makeReadyChimePCM24k())
+            if settings.autoPickupGreeting && !settings.usesGemini {
+                deliverPickupGreetingIfReady(callID: callID, langID: lang, audio: audio, inbound: inbound)
+            }
+        }
+    }
+
+    private func deliverPickupGreetingIfReady(
+        callID: String,
+        langID: String,
+        audio: VoiceAudioService,
+        inbound: any VoiceAISession
+    ) {
+        if let g = prewarmedGreeting, g.callID == callID, g.languageID == langID {
+            prewarmedGreeting = nil
+            audio.sendAssistantSpeech(g.pcm8k)
+            let voiceTag = g.usedClonedVoice ? "用你的声音" : ""
+            add(.note, "已接通 · 已自动\(voiceTag)向对方打招呼「\(g.text)」，请直接开口说")
+            inbound.addContextNote("[Context only] Your client just greeted the caller: \(g.text)")
+            AICallLog.write("timing: instant pickup greeting sent (\"\(g.text)\", 0 ms wait)")
+            return
+        }
+        // Super-fast pickup while greeting synthesis is still finishing: wait up to 1.2 s
+        // and only send if neither party has started speaking yet.
+        guard let task = prewarmGreetingTask else { return }
+        Task { [weak self, weak audio, weak inbound] in
+            let deadline = Date().addingTimeInterval(1.2)
+            while Date() < deadline {
+                if let self, let g = self.prewarmedGreeting, g.callID == callID {
+                    guard self.mode == .translate, self.callID == callID, !self.anySpeechObserved,
+                          let audio, let inbound else { return }
+                    self.prewarmedGreeting = nil
+                    if let fb = g.fishFallbackModel {
+                        (self.outboundSession as? FastCascadeSession)?.setFishModelOverride(fb)
+                        if let notice = g.fishFallbackNotice { self.add(.note, notice) }
+                    }
+                    audio.sendAssistantSpeech(g.pcm8k)
+                    let voiceTag = g.usedClonedVoice ? "用你的声音" : ""
+                    self.add(.note, "已接通 · 已自动\(voiceTag)向对方打招呼「\(g.text)」，请直接开口说")
+                    inbound.addContextNote("[Context only] Your client just greeted the caller: \(g.text)")
+                    AICallLog.write("timing: pickup greeting sent right after synthesis finished (\"\(g.text)\")")
+                    return
+                }
+                if task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
     }
 
     /// Graceful automatic downgrade: WebRTC UDP fails -> WebSocket; simultaneous fails -> Realtime.
@@ -3038,15 +3287,18 @@ final class AICallAssistant: ObservableObject {
                 sttLabel = "Deepgram Nova-3"
             }
 
-            let ttsName = s.isFishVoiceCloneReady ? "Fish 我的克隆音色(\(s.fishModel))"
+            var ttsName = s.isFishVoiceCloneReady ? "Fish 我的克隆音色(\(s.fishModel))"
                 : s.cascadeTTSProvider == "cartesia" && !s.cartesiaKey.isEmpty ? "Cartesia Sonic"
                 : s.cascadeTTSProvider == "elevenlabs" && !s.elevenLabsKey.isEmpty ? "ElevenLabs Flash"
                 : "OpenAI 真人声"
             if s.fishVoiceCloneEnabled {
-                do {
-                    _ = try await FishAudioService.listMyVoices(key: s.fishKey)
-                } catch {
-                    return "Fish Audio 检测失败：\(error.localizedDescription)"
+                switch await FishAudioService.testTTS(key: s.fishKey, model: s.fishModel, voiceID: s.fishVoiceID) {
+                case .ok(let m, let ms):
+                    ttsName = "Fish 我的克隆音色(\(m) · \(ms) ms)"
+                case .okFreeFallback(let req, let ms):
+                    ttsName = "Fish 免费版 s2.1-pro-free（\(req) 余额不足已自动切免费版 · \(ms) ms）"
+                case .fail(let err):
+                    return "Fish Audio 检测失败：\(err)"
                 }
             }
             let mtModel = s.cascadeMTModel.isEmpty ? "gpt-5.4-nano" : s.cascadeMTModel
@@ -3062,11 +3314,13 @@ final class AICallAssistant: ObservableObject {
 
         var fishSuffix = ""
         if s.fishVoiceCloneEnabled {
-            do {
-                _ = try await FishAudioService.listMyVoices(key: s.fishKey)
-                fishSuffix = " + Fish 我的音色就绪"
-            } catch {
-                return "Fish Audio 检测失败：\(error.localizedDescription)"
+            switch await FishAudioService.testTTS(key: s.fishKey, model: s.fishModel, voiceID: s.fishVoiceID) {
+            case .ok(let m, let ms):
+                fishSuffix = " + Fish 我的音色(\(m) · \(ms) ms) 就绪"
+            case .okFreeFallback(let req, let ms):
+                fishSuffix = " + Fish 免费版 s2.1-pro-free 就绪（\(req) 余额不足，通话会自动用免费版 · \(ms) ms）"
+            case .fail(let err):
+                return "Fish Audio 检测失败：\(err)"
             }
         }
 

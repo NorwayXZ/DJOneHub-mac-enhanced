@@ -13,6 +13,8 @@ import (
 // that a Mac can route call audio.
 func (a *app) kickModuleVoice() {}
 
+func (a *app) prepareModuleVoiceRuntime() {}
+
 func (a *app) ensureModuleVoiceRoute() error {
 	return errors.New("公开源码版未包含模块侧语音运行时")
 }

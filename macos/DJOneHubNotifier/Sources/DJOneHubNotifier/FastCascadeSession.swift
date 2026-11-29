@@ -83,6 +83,8 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
     var onHeardDelta: ((String) -> Void)?
     var onSaidDelta: ((String) -> Void)?
     var onError: ((String) -> Void)?
+    /// Non-fatal operational notice (e.g. Fish Audio HTTP 402 auto-fallback to free model or OpenAI TTS).
+    var onWarning: ((String) -> Void)?
 
     private var config: Config
     private let sttBackend: STTBackend
@@ -93,6 +95,11 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
     private var sttReady = false
     private var pending24k = Data()
     private var pending8k = Data()
+
+    // Sticky per-call TTS fallback state (protected by pipelineLock)
+    private var fishModelOverride: String?
+    private var fishDisabledForCall = false
+    private var warnedKeys: Set<String> = []
 
     // Soniox state
     private var sonioxFinalBuffer = ""
@@ -151,6 +158,37 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             self.config.targetLangCode = code
             AICallLog.write("\(self.tag) cascade: target → \(name) (\(code))")
         }
+    }
+
+    /// Allows prewarmed Fish Audio probes (e.g. 402 -> `s2.1-pro-free`) to steer this
+    /// session before turn #1 so the user doesn't pay a redundant 402 round-trip.
+    func setFishModelOverride(_ model: String) {
+        let clean = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        pipelineLock.lock()
+        fishModelOverride = clean
+        pipelineLock.unlock()
+    }
+
+    private func disableFishForCall() {
+        pipelineLock.lock()
+        fishDisabledForCall = true
+        pipelineLock.unlock()
+    }
+
+    private func currentFishFallbackState() -> (disabled: Bool, overrideModel: String?) {
+        pipelineLock.lock()
+        defer { pipelineLock.unlock() }
+        return (fishDisabledForCall, fishModelOverride)
+    }
+
+    private func emitWarningOnce(key: String, message: String) {
+        pipelineLock.lock()
+        let fresh = warnedKeys.insert(key).inserted
+        pipelineLock.unlock()
+        guard fresh else { return }
+        AICallLog.write("\(tag) cascade warning[\(key)]: \(message)")
+        onWarning?(message)
     }
 
     func appendAudio8k(_ pcm: Data) {
@@ -853,7 +891,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
                 clauseBuf += token
                 onSaidDelta?(token)
 
-                if shouldFlushClause(clauseBuf) {
+                if Self.shouldFlushClause(clauseBuf) {
                     queueClauseForTTS(clauseBuf)
                     clauseBuf = ""
                 }
@@ -878,15 +916,21 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         await ttsChain?.value
     }
 
-    private func shouldFlushClause(_ buf: String) -> Bool {
+    static func shouldFlushClause(_ buf: String) -> Bool {
         let trimmed = buf.trimmingCharacters(in: .whitespaces)
         guard let last = trimmed.last else { return false }
-        if ".?!。？！;；\n".contains(last), trimmed.count >= 6 { return true }
-        if ",，".contains(last), trimmed.count >= 28 { return true }
+        if ".?!。？！;；\n".contains(last), trimmed.count >= 2 { return true }
+        if ",，".contains(last), trimmed.count >= 14 { return true }
         return false
     }
 
     // MARK: - Stage 3: Streaming Lifelike TTS (24 kHz PCM16)
+
+    private enum TTSStreamOutcome {
+        case ok
+        case httpError(code: Int, message: String)
+        case transportError(String)
+    }
 
     private func streamTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
         switch cfg.ttsProvider {
@@ -897,15 +941,91 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         case "elevenlabs" where !cfg.elevenLabsKey.isEmpty:
             await streamElevenLabsTTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
         default:
-            await streamOpenAITTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+            _ = await streamOpenAITTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
         }
     }
 
     private func streamFishAudioTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
-        guard let url = URL(string: "https://api.fish.audio/v1/tts") else { return }
-        let cleanKey = cfg.fishKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let model = cfg.fishModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasOpenAIFallback = !cfg.openAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let (disabled, overrideModel) = currentFishFallbackState()
+        if disabled {
+            if hasOpenAIFallback {
+                _ = await streamOpenAITTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+            }
+            return
+        }
+
+        let configuredModel = cfg.fishModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "s2.1-pro" : cfg.fishModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeModel = overrideModel ?? configuredModel
+
+        let firstResult = await runFishAudioRequest(
+            text: text,
+            cfg: cfg,
+            model: activeModel,
+            startedAt: startedAt,
+            firstAudioLogged: &firstAudioLogged
+        )
+        switch firstResult {
+        case .ok:
+            return
+        case .httpError(let code, let msg):
+            // Fish Audio HTTP 402 ("Insufficient API credit"): automatically switch this call to
+            // `s2.1-pro-free` so the customer STILL hears the user's real cloned voice immediately!
+            if FishAudioService.isInsufficientCredit(statusCode: code, message: msg),
+               activeModel != FishAudioService.freeFallbackModel {
+                setFishModelOverride(FishAudioService.freeFallbackModel)
+                emitWarningOnce(
+                    key: "fish-402-free",
+                    message: "Fish Audio（\(activeModel)）余额不足，本通电话已自动切到免费版 \(FishAudioService.freeFallbackModel) 继续用你的音色发声（如需正式版请到 fish.audio 充值按量余额）"
+                )
+                let retry = await runFishAudioRequest(
+                    text: text,
+                    cfg: cfg,
+                    model: FishAudioService.freeFallbackModel,
+                    startedAt: startedAt,
+                    firstAudioLogged: &firstAudioLogged
+                )
+                if case .ok = retry { return }
+            }
+            if code == 401 || code == 403 {
+                disableFishForCall()
+            }
+            let detail = msg.isEmpty ? "HTTP \(code)" : "HTTP \(code)：\(msg)"
+            if hasOpenAIFallback {
+                emitWarningOnce(
+                    key: "fish-fallback-openai",
+                    message: "Fish Audio 克隆发声失败（\(detail)），已自动用 OpenAI 真人声兜底，确保客户听得见"
+                )
+                _ = await streamOpenAITTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+            } else {
+                emitWarningOnce(
+                    key: "fish-failed-no-fallback",
+                    message: "Fish Audio 发声失败（\(detail)），客户可能听不到声音"
+                )
+            }
+        case .transportError(let desc):
+            if hasOpenAIFallback {
+                emitWarningOnce(
+                    key: "fish-transport-openai",
+                    message: "Fish Audio 网络连接波动（\(desc)），本句已自动用 OpenAI 真人声兜底"
+                )
+                _ = await streamOpenAITTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+            }
+        }
+    }
+
+    private func runFishAudioRequest(
+        text: String,
+        cfg: Config,
+        model: String,
+        startedAt: Date,
+        firstAudioLogged: inout Bool
+    ) async -> TTSStreamOutcome {
+        guard let url = URL(string: "https://api.fish.audio/v1/tts") else {
+            return .transportError("地址无效")
+        }
+        let cleanKey = cfg.fishKey.trimmingCharacters(in: .whitespacesAndNewlines)
         var body: [String: Any] = [
             "text": text,
             "format": "pcm",
@@ -922,7 +1042,12 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(model, forHTTPHeaderField: "model")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        await streamRawPCM24k(request: req, provider: "fish-audio(\(model))", startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+        return await streamRawPCM24k(
+            request: req,
+            provider: "fish-audio(\(model))",
+            startedAt: startedAt,
+            firstAudioLogged: &firstAudioLogged
+        )
     }
 
     private func streamCartesiaTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
@@ -947,7 +1072,12 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
                 "sample_rate": 24_000,
             ] as [String: Any],
         ])
-        await streamRawPCM24k(request: req, provider: "cartesia", startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+        let outcome = await streamRawPCM24k(request: req, provider: "cartesia", startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+        if case .ok = outcome { return }
+        if !cfg.openAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            emitWarningOnce(key: "cartesia-fallback", message: "Cartesia 发声异常，已自动切 OpenAI 真人声兜底")
+            _ = await streamOpenAITTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+        }
     }
 
     private func streamElevenLabsTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
@@ -964,11 +1094,19 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             "text": text,
             "model_id": "eleven_flash_v2_5",
         ])
-        await streamRawPCM24k(request: req, provider: "elevenlabs", startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+        let outcome = await streamRawPCM24k(request: req, provider: "elevenlabs", startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+        if case .ok = outcome { return }
+        if !cfg.openAIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            emitWarningOnce(key: "elevenlabs-fallback", message: "ElevenLabs 发声异常，已自动切 OpenAI 真人声兜底")
+            _ = await streamOpenAITTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+        }
     }
 
-    private func streamOpenAITTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
-        guard let url = URL(string: cfg.openAIBase + "/v1/audio/speech") else { return }
+    @discardableResult
+    private func streamOpenAITTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async -> TTSStreamOutcome {
+        guard let url = URL(string: cfg.openAIBase + "/v1/audio/speech") else {
+            return .transportError("OpenAI 地址无效")
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 20
@@ -981,39 +1119,64 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
             "response_format": "pcm",
             "instructions": "Speak naturally, warmly, and casually like a real person on a live phone call. Relaxed conversational pace, natural intonation, never robotic.",
         ])
-        await streamRawPCM24k(request: req, provider: "openai-tts", startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
+        return await streamRawPCM24k(request: req, provider: "openai-tts", startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
     }
 
-    private func streamRawPCM24k(request: URLRequest, provider: String, startedAt: Date, firstAudioLogged: inout Bool) async {
+    private func streamRawPCM24k(
+        request: URLRequest,
+        provider: String,
+        startedAt: Date,
+        firstAudioLogged: inout Bool
+    ) async -> TTSStreamOutcome {
         do {
             let (bytes, response) = try await URLSession.shared.bytes(for: request)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else {
-                AICallLog.write("\(tag) cascade TTS(\(provider)) HTTP \(code)")
-                return
+                var errData = Data()
+                errData.reserveCapacity(512)
+                for try await b in bytes {
+                    errData.append(b)
+                    if errData.count >= 512 { break }
+                }
+                let msg = FishAudioService.extractErrorMessage(errData) ?? ""
+                AICallLog.write("\(tag) cascade TTS(\(provider)) HTTP \(code)\(msg.isEmpty ? "" : ": \(msg)")")
+                return .httpError(code: code, message: msg)
             }
-            // Emit ~80 ms chunks (3840 bytes @ 24 kHz mono PCM16) as soon as they arrive
+            // Emit first chunk at 40 ms (1920 bytes @ 24 kHz mono PCM16) for fast speech onset,
+            // then 80 ms chunks (3840 bytes) for smooth continuous playback.
             var buf = Data()
             buf.reserveCapacity(4_096)
+            var sentAny = false
             for try await byte in bytes {
-                if Task.isCancelled { return }
+                if Task.isCancelled { return .ok }
                 buf.append(byte)
-                if buf.count >= 3_840 {
+                let threshold = sentAny ? 3_840 : 1_920
+                if buf.count >= threshold {
                     if !firstAudioLogged {
                         firstAudioLogged = true
                         let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
                         AICallLog.write("\(tag) cascade TTS(\(provider)) first audio +\(ms) ms")
                     }
+                    sentAny = true
                     onAudio?(buf)
                     buf.removeAll(keepingCapacity: true)
                 }
             }
             if buf.count >= 2 {
                 if buf.count % 2 == 1 { buf.removeLast() }
+                if !firstAudioLogged {
+                    firstAudioLogged = true
+                    let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+                    AICallLog.write("\(tag) cascade TTS(\(provider)) first audio +\(ms) ms")
+                }
+                sentAny = true
                 onAudio?(buf)
             }
+            return sentAny ? .ok : .transportError("返回空音频")
         } catch {
+            if Task.isCancelled { return .ok }
             AICallLog.write("\(tag) cascade TTS(\(provider)) error: \(error.localizedDescription)")
+            return .transportError(error.localizedDescription)
         }
     }
 

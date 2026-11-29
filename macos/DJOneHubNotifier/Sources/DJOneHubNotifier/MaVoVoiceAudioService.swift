@@ -341,6 +341,7 @@ final class VoiceAudioService {
                 DispatchQueue.main.async { completion(.failure(detail)) }
             }
 
+            let uacT0 = Date()
             let openResult = self.openUAC(
                 uac,
                 vendorID: vendorID,
@@ -348,6 +349,7 @@ final class VoiceAudioService {
                 matchingLocationID: matchingLocationID,
                 preferredUID: preferredUID
             )
+            let openMs = Int(Date().timeIntervalSince(uacT0) * 1000)
             guard openResult == MAVO_UAC_OK else {
                 failStart(self.lastUACError(uac, fallback: "没有找到与模块匹配的 8 kHz UAC 设备。"))
                 return
@@ -357,6 +359,7 @@ final class VoiceAudioService {
                 return
             }
 
+            let engT0 = Date()
             self.resetBuffersSynchronously()
             do {
                 voiceProcessingEnabled = try self.startAudioEngine(session: session)
@@ -365,12 +368,16 @@ final class VoiceAudioService {
                 failStart("无法启动 Mac 麦克风/扬声器：\(error.localizedDescription)")
                 return
             }
+            let engMs = Int(Date().timeIntervalSince(engT0) * 1000)
             guard self.isCurrentSession(session) else {
                 failStart("语音启动已取消。")
                 return
             }
 
+            let bridgeT0 = Date()
             let startResult = mavo_uac_probe_start_pcm_bridge(uac)
+            let bridgeMs = Int(Date().timeIntervalSince(bridgeT0) * 1000)
+            AICallLog.write("timing: startUAC breakdown open=\(openMs)ms engine=\(engMs)ms bridge=\(bridgeMs)ms")
             guard startResult == MAVO_UAC_OK else {
                 failStart(self.lastUACError(uac, fallback: "无法启动模块 UAC PCM 通道。"))
                 return

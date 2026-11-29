@@ -52,7 +52,7 @@ func webAppHandler() http.Handler {
 	})
 }
 
-const appVersion = "1.3.0-proxy-preview.102"
+const appVersion = "1.3.0-proxy-preview.103"
 
 type receivedSMS struct {
 	Sender    string    `json:"sender"`
@@ -131,6 +131,7 @@ type app struct {
 	activeCall         *callRecord
 	callHistory        []callRecord
 	callPollInterval   time.Duration
+	callPollWake       chan struct{}
 	callLastPoll       time.Time
 	callLastPollError  string
 	callConfigured     bool
@@ -147,12 +148,14 @@ type app struct {
 	// Windows tray audio host: mute and recording requested from the window.
 	hostMuted, hostRecording bool
 
-	moduleVoiceMu     sync.Mutex
-	moduleVoiceOpMu   sync.Mutex
-	moduleVoiceReady  bool
-	moduleVoiceLast   time.Time
-	moduleVoiceErr    string
-	moduleVoiceDetail string
+	moduleVoiceMu          sync.Mutex
+	moduleVoiceOpMu        sync.Mutex
+	moduleVoiceReady       bool
+	moduleVoiceReadyLogged bool
+	moduleVoicePrepBusy    atomic.Bool
+	moduleVoiceLast        time.Time
+	moduleVoiceErr         string
+	moduleVoiceDetail      string
 
 	moduleSetupMu sync.RWMutex
 	moduleSetup   moduleSetupStatus

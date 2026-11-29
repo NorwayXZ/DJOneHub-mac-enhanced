@@ -47,7 +47,7 @@ final class CallCenter: ObservableObject {
                     guard let state = self?.activeCall?.state else { return false }
                     return ["dialing", "alerting", "incoming", "waiting"].contains(state)
                 }
-                try? await Task.sleep(nanoseconds: ringing ? 300_000_000 : 1_000_000_000)
+                try? await Task.sleep(nanoseconds: ringing ? 120_000_000 : 1_000_000_000)
             }
         }
     }
@@ -159,6 +159,9 @@ final class CallCenter: ObservableObject {
                     self.isDialing = false
                     self.lastActionError = nil
                 }
+                // Immediately refresh call status so prewarm & fast polling begin without idle wait.
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                await self.pollOnce()
             } catch {
                 await MainActor.run {
                     self.isDialing = false
@@ -173,6 +176,8 @@ final class CallCenter: ObservableObject {
             do {
                 try await api.answerCall()
                 lastActionError = nil
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                await self.pollOnce()
             } catch {
                 lastActionError = "接听失败：\(error.localizedDescription)"
             }
@@ -292,7 +297,7 @@ final class CallCenter: ObservableObject {
             if let routeError = config.routeError, !routeError.isEmpty {
                 throw APIError.http(409, "模块语音路由准备失败：\(routeError)")
             }
-            try await Task.sleep(for: .milliseconds(500))
+            try await Task.sleep(for: .milliseconds(70))
         }
         throw APIError.http(409, "等待模块 UAC 语音路由超过 40 秒。请在设置中查看初始化诊断。")
     }

@@ -12,6 +12,8 @@ import (
 
 func (a *app) kickModuleVoice() {}
 
+func (a *app) prepareModuleVoiceRuntime() {}
+
 func (a *app) ensureModuleVoiceRoute() error {
 	return errors.New("模块语音路由仅在 macOS 版本可用")
 }

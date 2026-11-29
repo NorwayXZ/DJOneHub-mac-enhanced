@@ -21,12 +21,33 @@ enum FishAudioError: LocalizedError {
     }
 }
 
+struct FishAudioSynthesisResult: Sendable {
+    let pcm24k: Data
+    let effectiveModel: String
+    let fellBackToFree: Bool
+}
+
+enum FishAudioTTSTest: Sendable {
+    case ok(model: String, ms: Int)
+    case okFreeFallback(requested: String, ms: Int)
+    case fail(String)
+}
+
 /// Handles Fish Audio pay-as-you-go API calls:
 /// - List user's own cloned voices (`GET /model?self=true`)
 /// - Instant 10-15s voice clone upload (`POST /model`, multipart/form-data)
 /// - Real-time 24 kHz PCM synthesis (`POST /v1/tts`) for live preview & calls
 enum FishAudioService {
     static let baseURL = "https://api.fish.audio"
+    static let freeFallbackModel = "s2.1-pro-free"
+
+    /// Detects Fish Audio insufficient-credit HTTP 402 so we can automatically fall back
+    /// to `s2.1-pro-free` (which still uses the user's cloned `reference_id`!) without silence.
+    static func isInsufficientCredit(statusCode: Int, message: String?) -> Bool {
+        if statusCode == 402 { return true }
+        let lower = (message ?? "").lowercased()
+        return lower.contains("insufficient") && lower.contains("credit")
+    }
 
     // MARK: Pure Parsers (unit-tested in --self-test)
 
@@ -157,12 +178,67 @@ enum FishAudioService {
     }
 
     static func synthesizePCM24k(key: String, model: String, voiceID: String, text: String) async throws -> Data {
+        try await synthesizePCM24kWithFallback(key: key, model: model, voiceID: voiceID, text: text).pcm24k
+    }
+
+    /// Synthesizes 24 kHz mono PCM16 using the user's cloned voice, automatically retrying
+    /// with `s2.1-pro-free` when a paid model returns HTTP 402 (insufficient API credit).
+    static func synthesizePCM24kWithFallback(
+        key: String,
+        model: String,
+        voiceID: String,
+        text: String
+    ) async throws -> FishAudioSynthesisResult {
         let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanKey.isEmpty else { throw FishAudioError.missingKey }
+        let requested = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "s2.1-pro" : model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let first = try await synthesizeSingle(key: cleanKey, model: requested, voiceID: voiceID, text: text)
+        if first.statusCode == 200, first.data.count >= 64 {
+            return FishAudioSynthesisResult(pcm24k: first.data, effectiveModel: requested, fellBackToFree: false)
+        }
+        let firstMsg = extractErrorMessage(first.data) ?? "HTTP \(first.statusCode)"
+        if isInsufficientCredit(statusCode: first.statusCode, message: firstMsg), requested != freeFallbackModel {
+            let retry = try await synthesizeSingle(key: cleanKey, model: freeFallbackModel, voiceID: voiceID, text: text)
+            if retry.statusCode == 200, retry.data.count >= 64 {
+                return FishAudioSynthesisResult(pcm24k: retry.data, effectiveModel: freeFallbackModel, fellBackToFree: true)
+            }
+            let retryMsg = extractErrorMessage(retry.data) ?? "HTTP \(retry.statusCode)"
+            throw FishAudioError.badResponse("Fish Audio 余额不足且免费版也失败（\(retryMsg)）")
+        }
+        if first.statusCode == 401 || first.statusCode == 403 {
+            throw FishAudioError.badResponse("Fish Audio Key 无效或未开通（\(firstMsg)）")
+        }
+        throw FishAudioError.badResponse("合成失败（HTTP \(first.statusCode)：\(firstMsg)）")
+    }
+
+    /// Tiny real TTS probe so "检测当前组合" catches HTTP 402 before the user dials.
+    static func testTTS(key: String, model: String, voiceID: String) async -> FishAudioTTSTest {
+        let requested = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "s2.1-pro" : model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t0 = Date()
+        do {
+            let res = try await synthesizePCM24kWithFallback(key: key, model: requested, voiceID: voiceID, text: "Hi.")
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            if res.fellBackToFree {
+                return .okFreeFallback(requested: requested, ms: ms)
+            }
+            return .ok(model: res.effectiveModel, ms: ms)
+        } catch {
+            return .fail(error.localizedDescription)
+        }
+    }
+
+    private static func synthesizeSingle(
+        key: String,
+        model: String,
+        voiceID: String,
+        text: String
+    ) async throws -> (data: Data, statusCode: Int) {
         guard let url = URL(string: "\(baseURL)/v1/tts") else {
             throw FishAudioError.badResponse("Fish Audio 地址无效")
         }
-        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "s2.1-pro" : model.trimmingCharacters(in: .whitespacesAndNewlines)
         var payload: [String: Any] = [
             "text": text,
             "format": "pcm",
@@ -175,28 +251,28 @@ enum FishAudioService {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 25
-        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(resolvedModel, forHTTPHeaderField: "model")
+        req.setValue(model, forHTTPHeaderField: "model")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200, data.count >= 64 else {
-            let msg = extractError(data) ?? "HTTP \(code)"
-            throw FishAudioError.badResponse("试听合成失败（\(msg)）")
-        }
-        return data
+        return (data, code)
     }
 
-    private static func extractError(_ data: Data) -> String? {
+    static func extractErrorMessage(_ data: Data) -> String? {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let msg = json["message"] as? String, !msg.isEmpty { return msg }
             if let detail = json["detail"] as? String, !detail.isEmpty { return detail }
             if let err = json["error"] as? String, !err.isEmpty { return err }
         }
         let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (raw?.isEmpty == false) ? String(raw!.prefix(140)) : nil
+        return (raw?.isEmpty == false) ? String(raw!.prefix(180)) : nil
+    }
+
+    private static func extractError(_ data: Data) -> String? {
+        extractErrorMessage(data)
     }
 }
 

@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	voiceRemoteDir        = "/tmp/mavo-call"
-	voiceRoutePIDFile     = "/run/mavo-voice-route.pid"
-	voiceRouteLogFile     = "/run/mavo-voice-route.log"
-	voiceCalibrationPID   = "/run/mavo-alsaucm.pid"
-	voiceCalibrationLog   = "/run/mavo-alsaucm.log"
-	voiceRouteRetryWindow = 30 * time.Second
+	voiceRemoteDir         = "/tmp/mavo-call"
+	voicePreparedStampFile = "/tmp/mavo-call/.prepared"
+	voiceRoutePIDFile      = "/run/mavo-voice-route.pid"
+	voiceRouteLogFile      = "/run/mavo-voice-route.log"
+	voiceCalibrationPID    = "/run/mavo-alsaucm.pid"
+	voiceCalibrationLog    = "/run/mavo-alsaucm.log"
+	voiceRouteRetryWindow  = 30 * time.Second
 )
 
 type voiceRuntimeManifest struct {
@@ -161,18 +162,76 @@ func (a *app) stopModuleVoiceRoute() {
 	log.Printf("module voice: route stopped")
 }
 
-func (a *app) startModuleVoiceRoute() error {
+// prepareModuleVoiceRuntime deploys the kernel modules, helper binary, and
+// VoLTE ACDB calibration while a call is still dialing/ringing — without
+// touching audio_enable, voc_svr, or --voice-route-session — so pickup skips
+// the ~2 s USB push and enters RUNNING immediately once CLCC reports active.
+func (a *app) prepareModuleVoiceRuntime() {
+	if !a.moduleVoicePrepBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer a.moduleVoicePrepBusy.Store(false)
+
+	a.moduleVoiceOpMu.Lock()
+	defer a.moduleVoiceOpMu.Unlock()
+
+	a.moduleVoiceMu.Lock()
+	alreadyReady := a.moduleVoiceReady
+	a.moduleVoiceMu.Unlock()
+	if alreadyReady {
+		return
+	}
+
 	manifest, err := loadVoiceManifest()
 	if err != nil {
-		return err
+		return
 	}
 	adb, err := openDJIUSBADB()
 	if err != nil {
-		return err
+		log.Printf("module voice: pre-prepare skipped (ADB): %v", err)
+		return
 	}
 	defer adb.Close()
 
-	// prepare(): root check, kernel check, deploy runtime, load drivers,
+	if err := prepareModuleVoiceRuntimeOnADB(adb, manifest); err != nil {
+		log.Printf("module voice: pre-prepare skipped: %v", err)
+	}
+}
+
+func voiceRuntimeIsPrepared(adb *adbClient, m *voiceRuntimeManifest) (bool, error) {
+	parts := []string{
+		"test -f '" + voicePreparedStampFile + "'",
+		"test \"$(cat '" + voicePreparedStampFile + "' 2>/dev/null)\" = '" + m.RuntimeVersion + "'",
+	}
+	for _, entry := range m.Files {
+		parts = append(parts, "test -s '"+voiceRemoteDir+"/"+entry.Name+"'")
+	}
+	parts = append(parts,
+		"test -x '"+voiceRemoteDir+"/"+m.Helper+"'",
+		voiceDeviceChecks(m),
+		"test -s '"+voiceCalibrationPID+"'",
+		"read pid expected_start < '"+voiceCalibrationPID+"'",
+		"test \"$(cut -d ' ' -f 22 \"/proc/$pid/stat\" 2>/dev/null)\" = \"$expected_start\"",
+		"test \"$(tr '\\000' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null | sed -n '1p')\" = /usr/bin/alsaucm_test",
+		"grep -q 'ACDB -> Sent VocProc Cal!' '"+voiceCalibrationLog+"' 2>/dev/null",
+		"test -c /dev/ttyGS0",
+		"test -p /run/voc_svr",
+	)
+	_, status, err := adb.shellChecked(strings.Join(parts, " && "), 8*time.Second)
+	if err != nil {
+		return false, err
+	}
+	return status == 0, nil
+}
+
+func prepareModuleVoiceRuntimeOnADB(adb *adbClient, manifest *voiceRuntimeManifest) error {
+	// Fast path (~30 ms): if the runtime, drivers, and ACDB calibration are
+	// already live on this module, skip the ~2 s USB push and self-check.
+	if prepared, err := voiceRuntimeIsPrepared(adb, manifest); err == nil && prepared {
+		return nil
+	}
+
+	// Slow path: root check, kernel check, deploy runtime, load drivers,
 	// calibrate VoLTE ACDB, verify voice endpoints and helper self-test.
 	out, status, err := adb.shellChecked("id -u", 8*time.Second)
 	if err != nil {
@@ -253,7 +312,25 @@ func (a *app) startModuleVoiceRoute() error {
 	if err := voiceShell(adb, "'"+voiceRemoteDir+"/"+manifest.Helper+"' --check", 15*time.Second); err != nil {
 		return fmt.Errorf("模块 PCM 桥自检失败: %w", err)
 	}
+	_ = voiceShell(adb, "printf '%s\\n' '"+manifest.RuntimeVersion+"' > '"+voicePreparedStampFile+"'", 5*time.Second)
 	log.Printf("module voice: runtime prepared (%s)", manifest.RuntimeVersion)
+	return nil
+}
+
+func (a *app) startModuleVoiceRoute() error {
+	manifest, err := loadVoiceManifest()
+	if err != nil {
+		return err
+	}
+	adb, err := openDJIUSBADB()
+	if err != nil {
+		return err
+	}
+	defer adb.Close()
+
+	if err := prepareModuleVoiceRuntimeOnADB(adb, manifest); err != nil {
+		return err
+	}
 
 	// startRouteOnly(): launch the voice-route-session helper and wait until
 	// the UAC route is RUNNING.
@@ -282,7 +359,7 @@ func (a *app) startModuleVoiceRoute() error {
 		}
 		defer adb.Close()
 	}
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 50; i++ {
 		ready, rerr := voiceRouteIsReady(adb, manifest)
 		if rerr != nil {
 			return rerr
@@ -290,7 +367,7 @@ func (a *app) startModuleVoiceRoute() error {
 		if ready {
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 	}
 	routeLog, _, _ := adb.shellChecked("test ! -f '"+voiceRouteLogFile+"' || tail -n 160 '"+voiceRouteLogFile+"'", 8*time.Second)
 	detail := strings.TrimSpace(routeLog)

@@ -159,6 +159,18 @@ enum SelfTest {
         precondition(fishOne?.id == "xyz789" && fishOne?.title == "Wei 的声音")
         let wav = FishAudioService.buildWAV(pcm: Data(count: 480))
         precondition(wav.count == 524 && String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
+        // Verify Fish 402 credit detection, faster clause flush, pickup greeting & ready chime
+        precondition(FishAudioService.isInsufficientCredit(statusCode: 402, message: nil))
+        precondition(FishAudioService.isInsufficientCredit(statusCode: 400, message: "Insufficient API credit for this model"))
+        precondition(!FishAudioService.isInsufficientCredit(statusCode: 401, message: "Unauthorized"))
+        precondition(FastCascadeSession.shouldFlushClause("Hi!"))
+        precondition(FastCascadeSession.shouldFlushClause("Okay, let me check,"))
+        precondition(!FastCascadeSession.shouldFlushClause("Hi,"))
+        precondition(CallLanguage.find("English").resolvedPickupGreeting(custom: "") == "Hello!")
+        precondition(CallLanguage.find("Japanese").resolvedPickupGreeting(custom: "") == "もしもし！")
+        precondition(CallLanguage.find("English").resolvedPickupGreeting(custom: "Hi there!") == "Hi there!")
+        let chime = AICallAssistant.makeReadyChimePCM24k()
+        precondition(chime.count > 4_000 && PCM.rms16(chime) > 0.02)
         print("DJOneHubNotifier self-test passed")
     }
 }

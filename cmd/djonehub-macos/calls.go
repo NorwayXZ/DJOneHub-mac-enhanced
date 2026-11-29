@@ -84,17 +84,51 @@ func mapCallState(raw string) string {
 	}
 }
 
+func (a *app) ensureCallPollWake() chan struct{} {
+	a.callMu.Lock()
+	defer a.callMu.Unlock()
+	if a.callPollWake == nil {
+		a.callPollWake = make(chan struct{}, 1)
+	}
+	return a.callPollWake
+}
+
+func (a *app) wakeCallPoller() {
+	a.callMu.RLock()
+	ch := a.callPollWake
+	a.callMu.RUnlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
 func (a *app) startCallPoller(ctx context.Context) {
 	interval := a.callPollInterval
 	if interval <= 0 {
 		interval = 3 * time.Second
 	}
+	wake := a.ensureCallPollWake()
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			if err := a.pollCallOnce(); err != nil {
+				log.Printf("call poll failed: %v", err)
+			}
+			timer.Reset(a.nextCallPoll(interval))
 		case <-timer.C:
 			if err := a.pollCallOnce(); err != nil {
 				log.Printf("call poll failed: %v", err)
@@ -104,8 +138,8 @@ func (a *app) startCallPoller(ctx context.Context) {
 	}
 }
 
-// nextCallPoll checks often while a call is ringing so a pickup is noticed
-// within half a second (the AI and the audio start from that moment), and
+// nextCallPoll checks quickly while a call is dialing or ringing so pickup is
+// noticed within ~200 ms (the AI and UAC audio start from that moment), and
 // falls back to the normal interval otherwise.
 func (a *app) nextCallPoll(normal time.Duration) time.Duration {
 	a.callMu.RLock()
@@ -113,7 +147,7 @@ func (a *app) nextCallPoll(normal time.Duration) time.Duration {
 	if a.activeCall != nil {
 		switch a.activeCall.State {
 		case "dialing", "alerting", "incoming", "waiting":
-			return 500 * time.Millisecond
+			return 200 * time.Millisecond
 		}
 	}
 	return normal
@@ -206,6 +240,9 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 			log.Printf("voice audio routing stopped")
 		}
 		if callEnded {
+			a.moduleVoiceMu.Lock()
+			a.moduleVoiceReadyLogged = false
+			a.moduleVoiceMu.Unlock()
 			releaseCallAudio()
 			go func() {
 				time.Sleep(1500 * time.Millisecond)
@@ -260,6 +297,13 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 	a.callMu.RLock()
 	swiftAudioHost := a.swiftAudioHost
 	a.callMu.RUnlock()
+	// Pre-deploy the module voice runtime (drivers + helper + ACDB calibration)
+	// while the call is still dialing/ringing — without touching audio_enable or
+	// UAC — so pickup skips the ~2 s USB file push and enters RUNNING right away.
+	if swiftAudioHost && (selected.State == "dialing" || selected.State == "alerting" ||
+		selected.State == "incoming" || selected.State == "waiting") {
+		go a.prepareModuleVoiceRuntime()
+	}
 	// Several module workers share one Mac microphone and speaker: only the
 	// worker holding the call-audio lock routes media, other calls stay silent.
 	if selected.State == "active" && scopedUSBSession != 0 && !acquireCallAudio() {
@@ -269,7 +313,13 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 		if err := a.ensureModuleVoiceRoute(); err != nil {
 			log.Printf("module voice route start for native MaVo host failed: %v", err)
 		} else {
-			log.Printf("module voice route ready for native MaVo audio host")
+			a.moduleVoiceMu.Lock()
+			shouldLog := !a.moduleVoiceReadyLogged
+			a.moduleVoiceReadyLogged = true
+			a.moduleVoiceMu.Unlock()
+			if shouldLog {
+				log.Printf("module voice route ready for native MaVo audio host")
+			}
 		}
 	} else if selected.State == "active" && a.audio != nil && !a.audioManualSet && !a.audio.isRunning() {
 		if err := a.ensureModuleVoiceRoute(); err != nil {
@@ -430,6 +480,13 @@ func (a *app) answerCall(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	log.Printf("answer call: ATA -> %s", strings.TrimSpace(response))
+	a.wakeCallPoller()
+	a.callMu.RLock()
+	swiftHost := a.swiftAudioHost
+	a.callMu.RUnlock()
+	if swiftHost {
+		go a.prepareModuleVoiceRuntime()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"answered": true,
 		"response": response,
@@ -522,6 +579,13 @@ func (a *app) dialCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("dial call: ATD%s; -> %s", number, strings.TrimSpace(response))
+	a.wakeCallPoller()
+	a.callMu.RLock()
+	swiftHost := a.swiftAudioHost
+	a.callMu.RUnlock()
+	if swiftHost {
+		go a.prepareModuleVoiceRuntime()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"dialing":  true,
 		"number":   number,
@@ -690,7 +754,22 @@ func (a *app) audioHostRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) audioHostConfig(w http.ResponseWriter, _ *http.Request) {
-	device := discoverDJIUSBDevice()
+	a.moduleVoiceMu.Lock()
+	routeReady := a.moduleVoiceReady
+	routeError := a.moduleVoiceErr
+	a.moduleVoiceMu.Unlock()
+	a.callMu.RLock()
+	hostEnabled := a.swiftAudioHost
+	a.callMu.RUnlock()
+
+	// Avoid shelling out to ioreg on every fast poll while waiting for routeReady;
+	// once the route is ready, always refresh the live USB identity for CoreAudio UAC.
+	var device *usbDeviceStatus
+	if !routeReady && a.usbDevice != nil {
+		device = a.usbDevice
+	} else {
+		device = discoverDJIUSBDevice()
+	}
 	if device == nil {
 		writeError(w, http.StatusBadGateway, "未找到模块 USB 身份")
 		return
@@ -699,13 +778,6 @@ func (a *app) audioHostConfig(w http.ResponseWriter, _ *http.Request) {
 		value, _ := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(raw), "0x"), 16, 32)
 		return value
 	}
-	a.moduleVoiceMu.Lock()
-	routeReady := a.moduleVoiceReady
-	routeError := a.moduleVoiceErr
-	a.moduleVoiceMu.Unlock()
-	a.callMu.RLock()
-	hostEnabled := a.swiftAudioHost
-	a.callMu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"vendor_id":    uint16(parse(device.VendorID)),
 		"product_id":   uint16(parse(device.ProductID)),
