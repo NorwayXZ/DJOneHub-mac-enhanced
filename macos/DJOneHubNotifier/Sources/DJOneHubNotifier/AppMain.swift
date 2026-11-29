@@ -150,6 +150,15 @@ enum SelfTest {
         )
         precondition(digestParsed?.meaning == "希望周二先发500件，单价按$12算")
         precondition(digestParsed?.actionNeeded == "确认周二能否发出" && digestParsed?.turnCount == 3)
+        // Verify Fish Audio voice clone JSON parsers & WAV container builder
+        let fishListSample = Data(#"{"total":1,"items":[{"_id":"abc123def","title":"我的声音","state":"trained"}]}"#.utf8)
+        let fishList = FishAudioService.parseVoiceList(fishListSample)
+        precondition(fishList.count == 1 && fishList[0].id == "abc123def" && fishList[0].title == "我的声音")
+        let fishOneSample = Data(#"{"_id":"xyz789","title":"Wei 的声音","state":"trained"}"#.utf8)
+        let fishOne = FishAudioService.parseClonedVoice(fishOneSample)
+        precondition(fishOne?.id == "xyz789" && fishOne?.title == "Wei 的声音")
+        let wav = FishAudioService.buildWAV(pcm: Data(count: 480))
+        precondition(wav.count == 524 && String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
         print("DJOneHubNotifier self-test passed")
     }
 }

@@ -49,8 +49,11 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         var mtKey: String
         var mtModel: String
 
-        // Stage 3: TTS provider ("openai" | "cartesia" | "elevenlabs")
+        // Stage 3: TTS provider ("openai" | "fish" | "cartesia" | "elevenlabs")
         var ttsProvider: String
+        var fishKey: String
+        var fishModel: String
+        var fishVoiceID: String
         var cartesiaKey: String
         var cartesiaVoiceID: String
         var elevenLabsKey: String
@@ -887,6 +890,8 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
 
     private func streamTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
         switch cfg.ttsProvider {
+        case "fish" where !cfg.fishKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            await streamFishAudioTTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
         case "cartesia" where !cfg.cartesiaKey.isEmpty:
             await streamCartesiaTTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
         case "elevenlabs" where !cfg.elevenLabsKey.isEmpty:
@@ -894,6 +899,30 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         default:
             await streamOpenAITTS(text, cfg: cfg, startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
         }
+    }
+
+    private func streamFishAudioTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {
+        guard let url = URL(string: "https://api.fish.audio/v1/tts") else { return }
+        let cleanKey = cfg.fishKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = cfg.fishModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "s2.1-pro" : cfg.fishModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        var body: [String: Any] = [
+            "text": text,
+            "format": "pcm",
+            "sample_rate": 24_000,
+            "latency": "balanced",
+        ]
+        let vid = cfg.fishVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !vid.isEmpty { body["reference_id"] = vid }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 20
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(model, forHTTPHeaderField: "model")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        await streamRawPCM24k(request: req, provider: "fish-audio(\(model))", startedAt: startedAt, firstAudioLogged: &firstAudioLogged)
     }
 
     private func streamCartesiaTTS(_ text: String, cfg: Config, startedAt: Date, firstAudioLogged: inout Bool) async {

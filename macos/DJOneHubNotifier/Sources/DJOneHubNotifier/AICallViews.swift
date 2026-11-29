@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Dial with AI
 
@@ -574,10 +575,13 @@ struct CallLanguagePickerView: View {
 struct AICallSettingsCard: View {
     @EnvironmentObject private var aiSettings: AICallSettings
     @StateObject private var catalog = AIModelCatalog.shared
+    @StateObject private var voiceRecorder = VoiceSampleRecorder()
     @State private var testResult: String?
     @State private var testing = false
     @State private var sonioxTestResult: String?
     @State private var testingSoniox = false
+    @State private var fishActionBusy = false
+    @State private var fishActionMessage: String?
     @State private var showingHistory = false
     @State private var showDeepgram = false
     @State private var showExtras = false
@@ -594,6 +598,7 @@ struct AICallSettingsCard: View {
             // 2. DEDICATED MODEL CARDS (one clear card per service/model!)
             openAICard
             sonioxCard
+            fishVoiceCloneCard
             deepgramCard
             geminiCard
             extraVoiceAndMTCard
@@ -903,7 +908,290 @@ struct AICallSettingsCard: View {
         }
     }
 
-    // MARK: Card 3 — Deepgram
+    // MARK: Card 3 — Fish Audio My Cloned Voice (Pay-As-You-Go Cross-Lingual Voice Cloning!)
+
+    private var fishVoiceCloneCard: some View {
+        let enabled = aiSettings.fishVoiceCloneEnabled
+        let ready = aiSettings.isFishVoiceCloneReady
+        return modelCard(
+            title: "Fish Audio 我的声音克隆",
+            subtitle: "按量付费性价比最高 · 录 10 秒中文，让客户听到“你本人”在说流利英语",
+            icon: "person.wave.2.fill",
+            highlighted: enabled,
+            accentColor: ready ? PhoneStyle.green : .orange,
+            keyConfigured: aiSettings.hasFishKey,
+            headerTrailing: {
+                HStack(spacing: 6) {
+                    if enabled {
+                        statusPill(ready ? "外语正用我的声音" : "已开 · 待补 Key/音色", color: ready ? PhoneStyle.green : .orange)
+                        Button("停用") {
+                            aiSettings.setFishVoiceCloneEnabled(false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("启用我的音色") {
+                            aiSettings.setFishVoiceCloneEnabled(true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(PhoneStyle.green)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                row("Fish Key") {
+                    SecureField("粘贴你的 Fish Audio API Key（按量充值、不用开月卡）", text: $aiSettings.fishKey)
+                        .textFieldStyle(.roundedBorder)
+                }
+                row("合成模型") {
+                    ModelPickerField(
+                        selection: $aiSettings.fishModel,
+                        placeholder: "s2.1-pro",
+                        recommended: ["s2.1-pro", "s2.1-pro-free", "s2-pro", "s1"],
+                        all: ["s2.1-pro", "s2.1-pro-free", "s2-pro", "s1"],
+                        presets: ["s2.1-pro", "s2.1-pro-free", "s2-pro", "s1"],
+                        recommendedTitle: "Fish Audio 实时模型（s2.1-pro 生产推荐 / s2.1-pro-free 免费试）",
+                        onFetch: { Task { await catalog.fetchFishVoices(key: aiSettings.fishKey) } }
+                    )
+                }
+                row("我的音色 ID") {
+                    TextField("录音克隆自动填入，或点右侧获取账号里的音色", text: $aiSettings.fishVoiceID)
+                        .textFieldStyle(.roundedBorder)
+
+                    Menu {
+                        if catalog.fishVoices.isEmpty {
+                            Text("还没有拉取音色（点右侧「获取音色」或直接下方录音克隆）")
+                        } else {
+                            Section("你 Fish Audio 账号里的音色") {
+                                ForEach(catalog.fishVoices) { item in
+                                    Button {
+                                        aiSettings.fishVoiceID = item.id
+                                        aiSettings.fishVoiceTitle = item.title
+                                    } label: {
+                                        let label = "\(item.title)（\(item.id.prefix(8))…）"
+                                        if aiSettings.fishVoiceID == item.id {
+                                            Label(label, systemImage: "checkmark")
+                                        } else {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            Task { await catalog.fetchFishVoices(key: aiSettings.fishKey) }
+                        } label: {
+                            Label("刷新账号音色列表", systemImage: "arrow.clockwise")
+                        }
+                    } label: {
+                        Text(catalog.fishVoices.isEmpty ? "选音色" : "选音色 (\(catalog.fishVoices.count))")
+                            .font(.caption)
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                    .fixedSize()
+
+                    Button {
+                        Task { await catalog.fetchFishVoices(key: aiSettings.fishKey) }
+                    } label: {
+                        Label(catalog.fishLoading ? "获取中…" : "获取音色", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(catalog.fishLoading || !aiSettings.hasFishKey)
+                }
+
+                if let status = catalog.fishStatus {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(status.hasPrefix("✓") ? PhoneStyle.green : .orange)
+                        .padding(.leading, 102)
+                }
+
+                // One-click 10-15s in-app voice clone recorder + English voice preview!
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 8) {
+                        if voiceRecorder.isRecording {
+                            Button {
+                                stopAndUploadVoiceClone()
+                            } label: {
+                                Label(String(format: "停止并克隆 (%.1fs)", voiceRecorder.elapsedSeconds),
+                                      systemImage: "stop.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .controlSize(.small)
+
+                            Button("取消") {
+                                voiceRecorder.cancelRecording()
+                                fishActionMessage = nil
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            // Live mic level indicator bar
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.primary.opacity(0.1))
+                                    Capsule()
+                                        .fill(PhoneStyle.green)
+                                        .frame(width: max(4, geo.size.width * voiceRecorder.inputLevel))
+                                        .animation(.linear(duration: 0.08), value: voiceRecorder.inputLevel)
+                                }
+                            }
+                            .frame(width: 80, height: 7)
+                        } else {
+                            Button {
+                                startVoiceSampleRecording()
+                            } label: {
+                                Label("录 10–15 秒克隆我的声音", systemImage: "mic.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color.accentColor)
+                            .controlSize(.small)
+                            .disabled(fishActionBusy || !aiSettings.hasFishKey)
+
+                            Button {
+                                importAudioFileForClone()
+                            } label: {
+                                Label("导入音频克隆…", systemImage: "folder")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(fishActionBusy || !aiSettings.hasFishKey)
+
+                            Button {
+                                previewClonedVoiceInEnglish()
+                            } label: {
+                                Label(voiceRecorder.isPlayingPreview ? "正在播放…" : "试听我说英文",
+                                      systemImage: voiceRecorder.isPlayingPreview ? "speaker.wave.3.fill" : "play.circle")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(fishActionBusy || !aiSettings.hasFishKey || !aiSettings.hasFishVoiceID)
+                        }
+                        Spacer()
+                    }
+
+                    if voiceRecorder.isRecording {
+                        Text("参考朗读（用平时打电话的语气自然念 10–15 秒）：“你好，我是今天负责这批货对接的，价格、数量和发货时间咱们在电话里直接确认就行，有任何问题随时跟我说。”")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else if let msg = fishActionMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(msg.hasPrefix("✓") ? PhoneStyle.green : (msg.hasPrefix("✕") ? .orange : .secondary))
+                    } else {
+                        Text("左右声道自动分工：你说话翻成外语给客户时用【你的克隆音色】，客户说话翻成中文给你听时继续用【普通标准音色】，不会听见自己跟自己说话。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(9)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.04)))
+                .padding(.leading, 102)
+            }
+        }
+    }
+
+    private func startVoiceSampleRecording() {
+        fishActionMessage = nil
+        do {
+            try voiceRecorder.startRecording()
+        } catch {
+            fishActionMessage = "✕ 无法启动录音：\(error.localizedDescription)"
+        }
+    }
+
+    private func stopAndUploadVoiceClone() {
+        let secs = voiceRecorder.elapsedSeconds
+        let wavData = voiceRecorder.stopAndExportWAV()
+        guard secs >= 3.0, wavData.count > 10_000 else {
+            fishActionMessage = "✕ 录音太短（不到 3 秒），请自然念 10–15 秒中文再停止"
+            return
+        }
+        uploadVoiceClone(audioData: wavData, filename: "my-voice.wav", mimeType: "audio/wav")
+    }
+
+    private func importAudioFileForClone() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 10–30 秒你的清晰人声录音（WAV / MP3 / M4A）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.wav, .mp3, .mpeg4Audio, .audio]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
+            fishActionMessage = "✕ 无法读取该音频文件"
+            return
+        }
+        let ext = url.pathExtension.lowercased()
+        let mime = ext == "mp3" ? "audio/mpeg" : (ext == "m4a" ? "audio/mp4" : "audio/wav")
+        uploadVoiceClone(audioData: data, filename: url.lastPathComponent, mimeType: mime)
+    }
+
+    private func uploadVoiceClone(audioData: Data, filename: String, mimeType: String) {
+        fishActionBusy = true
+        fishActionMessage = "正在上传样本到 Fish Audio 克隆你的专属音色…"
+        let key = aiSettings.fishKey
+        let owner = aiSettings.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = owner.isEmpty ? "我的声音 (DJOneHub)" : "\(owner) 的声音"
+        Task {
+            defer { fishActionBusy = false }
+            do {
+                let item = try await FishAudioService.cloneVoice(
+                    key: key,
+                    title: title,
+                    audioData: audioData,
+                    filename: filename,
+                    mimeType: mimeType
+                )
+                aiSettings.fishVoiceID = item.id
+                aiSettings.fishVoiceTitle = item.title
+                catalog.rememberFishVoice(item)
+                fishActionMessage = "✓ 克隆成功！音色「\(item.title)」已保存（ID: \(item.id.prefix(10))…），点「试听我说英文」听听效果吧！"
+            } catch {
+                fishActionMessage = "✕ \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func previewClonedVoiceInEnglish() {
+        fishActionBusy = true
+        fishActionMessage = "正在用你的声音合成一句地道英文试听…"
+        let key = aiSettings.fishKey
+        let model = aiSettings.fishModel
+        let voiceID = aiSettings.fishVoiceID
+        let owner = aiSettings.ownerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sample = owner.isEmpty
+            ? "Hi there! Thanks for taking my call. Let's quickly confirm the shipment schedule and pricing together."
+            : "Hi there, this is \(owner)! Thanks for taking my call. Let's quickly confirm the shipment schedule and pricing together."
+        Task {
+            defer { fishActionBusy = false }
+            do {
+                let pcm = try await FishAudioService.synthesizePCM24k(
+                    key: key,
+                    model: model,
+                    voiceID: voiceID,
+                    text: sample
+                )
+                try voiceRecorder.playPreviewPCM24k(pcm)
+                fishActionMessage = "✓ 正在播放你本人音色的英文试听（\(model)）"
+            } catch {
+                fishActionMessage = "✕ \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: Card 4 — Deepgram
 
     private var deepgramCard: some View {
         let active = aiSettings.isUsingDeepgram
