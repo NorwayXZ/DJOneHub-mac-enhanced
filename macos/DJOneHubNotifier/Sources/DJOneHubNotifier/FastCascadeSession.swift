@@ -42,6 +42,7 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         var sonioxKey: String
         var sonioxModel: String          // default "stt-rt-v6"
         var deepgramKey: String
+        var deepgramModel: String        // default "nova-3"
 
         // Optional Stage 2: Fast MT override (e.g. Groq / Cerebras / gpt-5.4-nano)
         var mtBaseURL: String
@@ -490,9 +491,12 @@ final class FastCascadeSession: NSObject, VoiceAISession, @unchecked Sendable {
         } else {
             dgLang = "multi"
         }
+        let dgModel = config.deepgramModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "nova-3"
+            : config.deepgramModel.trimmingCharacters(in: .whitespacesAndNewlines)
         var comps = URLComponents(string: "wss://api.deepgram.com/v1/listen")!
         var items = [
-            URLQueryItem(name: "model", value: "nova-3"),
+            URLQueryItem(name: "model", value: dgModel),
             URLQueryItem(name: "encoding", value: "linear16"),
             URLQueryItem(name: "sample_rate", value: "24000"),
             URLQueryItem(name: "channels", value: "1"),

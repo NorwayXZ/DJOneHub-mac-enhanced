@@ -31,6 +31,7 @@ final class AICallSettings: ObservableObject {
     @Published var sonioxKey: String { didSet { KeyFile.write(sonioxKey, name: "ai-soniox.key") } }
     @AppStorage("ai.sonioxModel") var sonioxModel = "stt-rt-v6"
     @Published var deepgramKey: String { didSet { KeyFile.write(deepgramKey, name: "ai-deepgram.key") } }
+    @AppStorage("ai.deepgramModel") var deepgramModel = "nova-3"
     @AppStorage("ai.cascadeMTBaseURL") var cascadeMTBaseURL = ""
     @Published var cascadeMTKey: String { didSet { KeyFile.write(cascadeMTKey, name: "ai-cascade-mt.key") } }
     @AppStorage("ai.cascadeMTModel") var cascadeMTModel = "gpt-5.4-nano"
@@ -130,7 +131,8 @@ final class AICallSettings: ObservableObject {
                 let m = sonioxModel.trimmingCharacters(in: .whitespacesAndNewlines)
                 stt = "Soniox \(m.isEmpty ? "stt-rt-v6" : m)"
             case "deepgram":
-                stt = "Deepgram Nova-3"
+                let dm = deepgramModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                stt = "Deepgram \(dm.isEmpty ? "nova-3" : dm)"
             default:
                 stt = "OpenAI 听写"
             }
@@ -237,6 +239,327 @@ final class AICallSettings: ObservableObject {
         if base.hasSuffix("/v1") { base.removeLast(3) }
         base = base.replacingOccurrences(of: "platform.openai.com", with: "api.openai.com")
         return base.isEmpty ? "https://api.openai.com" : base
+    }
+}
+
+// MARK: - Live Model Catalog Fetcher (OpenAI, Soniox, Deepgram, Gemini, Custom MT)
+
+/// Fetches and caches live model lists from each configured AI provider so the
+/// user can freely discover and pick models instead of typing IDs from memory.
+@MainActor
+final class AIModelCatalog: ObservableObject {
+    static let shared = AIModelCatalog()
+
+    @Published var openAIRealtimeModels: [String] = []
+    @Published var openAITextModels: [String] = []
+    @Published var openAIAllModels: [String] = []
+    @Published var openAILoading = false
+    @Published var openAIStatus: String?
+
+    @Published var sonioxRealtimeModels: [String] = []
+    @Published var sonioxAllModels: [String] = []
+    @Published var sonioxLoading = false
+    @Published var sonioxStatus: String?
+
+    @Published var deepgramModels: [String] = []
+    @Published var deepgramLoading = false
+    @Published var deepgramStatus: String?
+
+    @Published var geminiLiveModels: [String] = []
+    @Published var geminiTextModels: [String] = []
+    @Published var geminiAllModels: [String] = []
+    @Published var geminiLoading = false
+    @Published var geminiStatus: String?
+
+    @Published var customMTModels: [String] = []
+    @Published var customMTLoading = false
+    @Published var customMTStatus: String?
+
+    private enum CacheKey {
+        static let openAIAll = "ai.cache.models.openai.all"
+        static let sonioxRT = "ai.cache.models.soniox.rt"
+        static let sonioxAll = "ai.cache.models.soniox.all"
+        static let deepgram = "ai.cache.models.deepgram"
+        static let geminiLive = "ai.cache.models.gemini.live"
+        static let geminiText = "ai.cache.models.gemini.text"
+        static let geminiAll = "ai.cache.models.gemini.all"
+        static let customMT = "ai.cache.models.customMT"
+    }
+
+    private init() {
+        let d = UserDefaults.standard
+        if let cached = d.stringArray(forKey: CacheKey.openAIAll), !cached.isEmpty {
+            applyOpenAI(cached)
+        }
+        sonioxRealtimeModels = d.stringArray(forKey: CacheKey.sonioxRT) ?? []
+        sonioxAllModels = d.stringArray(forKey: CacheKey.sonioxAll) ?? []
+        deepgramModels = d.stringArray(forKey: CacheKey.deepgram) ?? []
+        geminiLiveModels = d.stringArray(forKey: CacheKey.geminiLive) ?? []
+        geminiTextModels = d.stringArray(forKey: CacheKey.geminiText) ?? []
+        geminiAllModels = d.stringArray(forKey: CacheKey.geminiAll) ?? []
+        customMTModels = d.stringArray(forKey: CacheKey.customMT) ?? []
+    }
+
+    private func applyOpenAI(_ all: [String]) {
+        let split = Self.categorizeOpenAIModels(all)
+        openAIAllModels = all
+        openAIRealtimeModels = split.realtime
+        openAITextModels = split.text
+    }
+
+    // MARK: Pure Parsers (unit-tested in --self-test)
+
+    nonisolated static func parseOpenAICompatibleModels(_ data: Data) -> [String] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        let list = (json["data"] as? [[String: Any]]) ?? (json["models"] as? [[String: Any]]) ?? []
+        var seen = Set<String>()
+        var ids: [String] = []
+        for item in list {
+            let raw = (item["id"] as? String) ?? (item["name"] as? String) ?? ""
+            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !id.isEmpty && seen.insert(id).inserted { ids.append(id) }
+        }
+        return ids.sorted()
+    }
+
+    nonisolated static func categorizeOpenAIModels(_ all: [String]) -> (realtime: [String], text: [String]) {
+        let realtime = all.filter { id in
+            let l = id.lowercased()
+            return (l.contains("realtime") || l.contains("live"))
+                && !l.contains("transcribe") && !l.contains("whisper")
+        }.sorted { a, b in
+            // Prefer latest non-dated aliases first (e.g. gpt-realtime-2.1 before dated snapshots)
+            let aDated = a.range(of: #"20\d{2}-\d{2}-\d{2}"#, options: .regularExpression) != nil
+            let bDated = b.range(of: #"20\d{2}-\d{2}-\d{2}"#, options: .regularExpression) != nil
+            if aDated != bDated { return !aDated }
+            return a.localizedStandardCompare(b) == .orderedDescending
+        }
+
+        let excludedTokens = [
+            "realtime", "live", "whisper", "transcribe", "tts", "embedding",
+            "dall-e", "image", "sora", "moderation", "audio", "babbage", "davinci", "codex",
+        ]
+        let text = all.filter { id in
+            let l = id.lowercased()
+            if excludedTokens.contains(where: { l.contains($0) }) { return false }
+            return l.hasPrefix("gpt-") || l.hasPrefix("o1") || l.hasPrefix("o3") || l.hasPrefix("o4")
+                || l.hasPrefix("chatgpt") || !all.contains(where: { $0.hasPrefix("gpt-") })
+        }.sorted { a, b in
+            let aDated = a.range(of: #"20\d{2}-\d{2}-\d{2}"#, options: .regularExpression) != nil
+            let bDated = b.range(of: #"20\d{2}-\d{2}-\d{2}"#, options: .regularExpression) != nil
+            if aDated != bDated { return !aDated }
+            return a.localizedStandardCompare(b) == .orderedDescending
+        }
+        return (realtime, text.isEmpty ? all : text)
+    }
+
+    nonisolated static func parseSonioxModels(_ data: Data) -> (realtime: [String], all: [String]) {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = json["models"] as? [[String: Any]] else { return ([], []) }
+        var rt: [String] = []
+        var all: [String] = []
+        var seen = Set<String>()
+        for item in list {
+            guard let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !id.isEmpty, seen.insert(id).inserted else { continue }
+            all.append(id)
+            let mode = (item["transcription_mode"] as? String)?.lowercased() ?? ""
+            if mode == "real_time" || id.lowercased().contains("-rt-") || id.lowercased().hasPrefix("stt-rt") {
+                rt.append(id)
+            }
+        }
+        let sortDesc: (String, String) -> Bool = { $0.localizedStandardCompare($1) == .orderedDescending }
+        return (rt.sorted(by: sortDesc), all.sorted(by: sortDesc))
+    }
+
+    nonisolated static func parseDeepgramModels(_ data: Data) -> [String] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let stt = json["stt"] as? [[String: Any]] else { return [] }
+        var seen = Set<String>()
+        var streaming: [String] = []
+        for item in stt {
+            let isStreaming = (item["streaming"] as? Bool) ?? true
+            guard isStreaming else { continue }
+            let name = ((item["canonical_name"] as? String) ?? (item["name"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty && seen.insert(name).inserted {
+                streaming.append(name)
+            }
+        }
+        return streaming.sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+    }
+
+    nonisolated static func parseGeminiModels(_ data: Data) -> (live: [String], text: [String], all: [String]) {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let models = json["models"] as? [[String: Any]] else { return ([], [], []) }
+        var live: [String] = []
+        var text: [String] = []
+        var all: [String] = []
+        var seen = Set<String>()
+        for item in models {
+            guard let rawName = item["name"] as? String else { continue }
+            let id = rawName.hasPrefix("models/") ? String(rawName.dropFirst(7)) : rawName
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            all.append(id)
+            let methods = (item["supportedGenerationMethods"] as? [String]) ?? []
+            let lower = id.lowercased()
+            if methods.contains("bidiGenerateContent") || lower.contains("live") {
+                live.append(id)
+            }
+            if methods.contains("generateContent") && lower.contains("gemini") && !lower.contains("embedding") {
+                text.append(id)
+            }
+        }
+        let sortDesc: (String, String) -> Bool = { $0.localizedStandardCompare($1) == .orderedDescending }
+        return (live.sorted(by: sortDesc), text.sorted(by: sortDesc), all.sorted(by: sortDesc))
+    }
+
+    // MARK: Network Fetchers
+
+    func fetchOpenAI(base: String, key: String) async {
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { openAIStatus = "请先填入 OpenAI API Key"; return }
+        guard let url = URL(string: "\(base)/v1/models") else { openAIStatus = "服务地址无效"; return }
+        openAILoading = true
+        openAIStatus = nil
+        defer { openAILoading = false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                openAIStatus = code == 401 || code == 403 ? "API Key 无效或无权访问（HTTP \(code)）" : "获取失败（HTTP \(code)）"
+                return
+            }
+            let ids = Self.parseOpenAICompatibleModels(data)
+            guard !ids.isEmpty else { openAIStatus = "接口未返回模型列表"; return }
+            applyOpenAI(ids)
+            UserDefaults.standard.set(ids, forKey: CacheKey.openAIAll)
+            openAIStatus = "✓ 已获取 \(ids.count) 个模型（实时语音 \(openAIRealtimeModels.count) 个，文字 \(openAITextModels.count) 个）"
+        } catch {
+            openAIStatus = "获取失败：\(error.localizedDescription)"
+        }
+    }
+
+    func fetchSoniox(key: String) async {
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { sonioxStatus = "请先填入 Soniox API Key"; return }
+        guard let url = URL(string: "https://api.soniox.com/v1/models") else { return }
+        sonioxLoading = true
+        sonioxStatus = nil
+        defer { sonioxLoading = false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                sonioxStatus = code == 401 || code == 403 ? "Soniox Key 无效或未开通（HTTP \(code)）" : "获取失败（HTTP \(code)）"
+                return
+            }
+            let parsed = Self.parseSonioxModels(data)
+            guard !parsed.all.isEmpty else { sonioxStatus = "未返回可用模型"; return }
+            sonioxRealtimeModels = parsed.realtime
+            sonioxAllModels = parsed.all
+            UserDefaults.standard.set(parsed.realtime, forKey: CacheKey.sonioxRT)
+            UserDefaults.standard.set(parsed.all, forKey: CacheKey.sonioxAll)
+            sonioxStatus = "✓ 已获取 \(parsed.realtime.count) 个实时模型（共 \(parsed.all.count) 个）"
+        } catch {
+            sonioxStatus = "获取失败：\(error.localizedDescription)"
+        }
+    }
+
+    func fetchDeepgram(key: String) async {
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { deepgramStatus = "请先填入 Deepgram Key"; return }
+        guard let url = URL(string: "https://api.deepgram.com/v1/models") else { return }
+        deepgramLoading = true
+        deepgramStatus = nil
+        defer { deepgramLoading = false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Token \(cleanKey)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                deepgramStatus = code == 401 || code == 403 ? "Deepgram Key 无效（HTTP \(code)）" : "获取失败（HTTP \(code)）"
+                return
+            }
+            let models = Self.parseDeepgramModels(data)
+            guard !models.isEmpty else { deepgramStatus = "未返回流式识别模型"; return }
+            deepgramModels = models
+            UserDefaults.standard.set(models, forKey: CacheKey.deepgram)
+            deepgramStatus = "✓ 已获取 \(models.count) 个流式识别模型"
+        } catch {
+            deepgramStatus = "获取失败：\(error.localizedDescription)"
+        }
+    }
+
+    func fetchGemini(key: String) async {
+        let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { geminiStatus = "请先填入 Gemini Key"; return }
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200") else { return }
+        geminiLoading = true
+        geminiStatus = nil
+        defer { geminiLoading = false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue(cleanKey, forHTTPHeaderField: "x-goog-api-key")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                geminiStatus = code == 400 || code == 401 || code == 403 ? "Gemini Key 无效（HTTP \(code)）" : "获取失败（HTTP \(code)）"
+                return
+            }
+            let parsed = Self.parseGeminiModels(data)
+            guard !parsed.all.isEmpty else { geminiStatus = "未返回模型列表"; return }
+            geminiLiveModels = parsed.live
+            geminiTextModels = parsed.text
+            geminiAllModels = parsed.all
+            UserDefaults.standard.set(parsed.live, forKey: CacheKey.geminiLive)
+            UserDefaults.standard.set(parsed.text, forKey: CacheKey.geminiText)
+            UserDefaults.standard.set(parsed.all, forKey: CacheKey.geminiAll)
+            geminiStatus = "✓ 已获取 \(parsed.all.count) 个模型（实时 \(parsed.live.count) 个，文字 \(parsed.text.count) 个）"
+        } catch {
+            geminiStatus = "获取失败：\(error.localizedDescription)"
+        }
+    }
+
+    func fetchCustomMT(base: String, key: String, fallbackBase: String, fallbackKey: String) async {
+        let rawBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleanBase = rawBase.isEmpty ? fallbackBase : rawBase
+        while cleanBase.hasSuffix("/") { cleanBase.removeLast() }
+        if cleanBase.hasSuffix("/v1") { cleanBase.removeLast(3) }
+        let rawKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = rawKey.isEmpty ? fallbackKey.trimmingCharacters(in: .whitespacesAndNewlines) : rawKey
+        guard !cleanKey.isEmpty else { customMTStatus = "请先填入对应的 API Key"; return }
+        guard let url = URL(string: "\(cleanBase)/v1/models") else { customMTStatus = "意译地址无效"; return }
+        customMTLoading = true
+        customMTStatus = nil
+        defer { customMTLoading = false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                customMTStatus = "获取失败（HTTP \(code)）"
+                return
+            }
+            let ids = Self.parseOpenAICompatibleModels(data)
+            guard !ids.isEmpty else { customMTStatus = "未返回模型列表"; return }
+            customMTModels = ids
+            UserDefaults.standard.set(ids, forKey: CacheKey.customMT)
+            customMTStatus = "✓ 已获取 \(ids.count) 个模型"
+        } catch {
+            customMTStatus = "获取失败：\(error.localizedDescription)"
+        }
     }
 }
 
@@ -1075,6 +1398,7 @@ final class AICallAssistant: ObservableObject {
                 sonioxKey: settings.sonioxKey,
                 sonioxModel: settings.sonioxModel,
                 deepgramKey: settings.deepgramKey,
+                deepgramModel: settings.deepgramModel,
                 mtBaseURL: settings.cascadeMTBaseURL,
                 mtKey: settings.cascadeMTKey,
                 mtModel: settings.cascadeMTModel,
@@ -1102,6 +1426,7 @@ final class AICallAssistant: ObservableObject {
                 sonioxKey: settings.sonioxKey,
                 sonioxModel: settings.sonioxModel,
                 deepgramKey: settings.deepgramKey,
+                deepgramModel: settings.deepgramModel,
                 mtBaseURL: settings.cascadeMTBaseURL,
                 mtKey: settings.cascadeMTKey,
                 mtModel: settings.cascadeMTModel,
@@ -1120,7 +1445,9 @@ final class AICallAssistant: ObservableObject {
             case .soniox:
                 let m = settings.sonioxModel.trimmingCharacters(in: .whitespacesAndNewlines)
                 sttTag = "Soniox \(m.isEmpty ? "stt-rt-v6" : m)"
-            case .deepgram: sttTag = "Deepgram Nova-3"
+            case .deepgram:
+                let dm = settings.deepgramModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                sttTag = "Deepgram \(dm.isEmpty ? "nova-3" : dm)"
             case .openai: sttTag = "OpenAI 听写"
             }
             let ttsTag = settings.cascadeTTSProvider == "cartesia" && !settings.cartesiaKey.isEmpty ? "Cartesia"

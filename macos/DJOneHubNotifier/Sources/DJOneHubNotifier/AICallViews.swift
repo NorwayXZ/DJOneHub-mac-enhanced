@@ -557,12 +557,12 @@ struct CallLanguagePickerView: View {
 
 struct AICallSettingsCard: View {
     @EnvironmentObject private var aiSettings: AICallSettings
+    @StateObject private var catalog = AIModelCatalog.shared
     @State private var testResult: String?
     @State private var testing = false
     @State private var sonioxTestResult: String?
     @State private var testingSoniox = false
     @State private var showingHistory = false
-    @State private var showOpenAIAdvanced = false
     @State private var showDeepgram = false
     @State private var showExtras = false
     @State private var showGemini = false
@@ -724,24 +724,67 @@ struct AICallSettingsCard: View {
                         .padding(.leading, 102)
                 }
 
-                DisclosureGroup("OpenAI 模型版本（一般保持默认即可）", isExpanded: $showOpenAIAdvanced) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        row("实时语音模型") {
-                            TextField("gpt-realtime-2.1", text: $aiSettings.realtimeModel)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        row("整理意译模型") {
-                            TextField("gpt-5.4-nano", text: $aiSettings.cascadeMTModel)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        row("谈话概要模型") {
-                            TextField("gpt-5.4-mini", text: $aiSettings.textModel)
-                                .textFieldStyle(.roundedBorder)
-                        }
+                Divider().padding(.vertical, 2)
+
+                HStack(spacing: 8) {
+                    Text("模型选择")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Button {
+                        Task { await catalog.fetchOpenAI(base: aiSettings.trimmedBase, key: aiSettings.apiKey) }
+                    } label: {
+                        Label(catalog.openAILoading ? "获取中…" : "获取模型", systemImage: "arrow.clockwise")
+                            .font(.caption)
                     }
-                    .padding(.top, 6)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(catalog.openAILoading || !aiSettings.hasOpenAIKey)
+                    if let status = catalog.openAIStatus {
+                        Text(status)
+                            .font(.caption2)
+                            .foregroundStyle(status.hasPrefix("✓") ? PhoneStyle.green : .orange)
+                            .lineLimit(1)
+                    } else if !catalog.openAIAllModels.isEmpty {
+                        Text("已缓存 \(catalog.openAIAllModels.count) 个模型，可随时点下拉切换")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
                 }
-                .font(.caption)
+
+                row("实时语音模型") {
+                    ModelPickerField(
+                        selection: $aiSettings.realtimeModel,
+                        placeholder: "gpt-realtime-2.1",
+                        recommended: catalog.openAIRealtimeModels,
+                        all: catalog.openAIAllModels,
+                        presets: ["gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime-1.5", "gpt-realtime-mini", "gpt-live-1.1"],
+                        recommendedTitle: "实时语音模型",
+                        onFetch: { Task { await catalog.fetchOpenAI(base: aiSettings.trimmedBase, key: aiSettings.apiKey) } }
+                    )
+                }
+                row("整理意译模型") {
+                    ModelPickerField(
+                        selection: $aiSettings.cascadeMTModel,
+                        placeholder: "gpt-5.4-nano",
+                        recommended: catalog.openAITextModels,
+                        all: catalog.openAIAllModels,
+                        presets: ["gpt-5.4-nano", "gpt-5.4-mini", "gpt-5-nano", "gpt-4.1-mini", "gpt-4o-mini"],
+                        recommendedTitle: "推荐文字模型",
+                        onFetch: { Task { await catalog.fetchOpenAI(base: aiSettings.trimmedBase, key: aiSettings.apiKey) } }
+                    )
+                }
+                row("谈话概要模型") {
+                    ModelPickerField(
+                        selection: $aiSettings.textModel,
+                        placeholder: "gpt-5.4-mini",
+                        recommended: catalog.openAITextModels,
+                        all: catalog.openAIAllModels,
+                        presets: ["gpt-5.4-mini", "gpt-5.4-nano", "gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini"],
+                        recommendedTitle: "推荐文字模型",
+                        onFetch: { Task { await catalog.fetchOpenAI(base: aiSettings.trimmedBase, key: aiSettings.apiKey) } }
+                    )
+                }
             }
         }
     }
@@ -783,10 +826,26 @@ struct AICallSettingsCard: View {
                         .textFieldStyle(.roundedBorder)
                 }
                 row("识别模型") {
-                    TextField("stt-rt-v6", text: $aiSettings.sonioxModel)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 180)
-                    Button(testingSoniox ? "测试中…" : "测试 Soniox") {
+                    ModelPickerField(
+                        selection: $aiSettings.sonioxModel,
+                        placeholder: "stt-rt-v6",
+                        recommended: catalog.sonioxRealtimeModels,
+                        all: catalog.sonioxAllModels,
+                        presets: ["stt-rt-v6", "stt-rt-v5", "stt-rt-v4", "stt-rt-v3"],
+                        recommendedTitle: "实时流式模型（通话推荐）",
+                        onFetch: { Task { await catalog.fetchSoniox(key: aiSettings.sonioxKey) } }
+                    )
+                    Button {
+                        Task { await catalog.fetchSoniox(key: aiSettings.sonioxKey) }
+                    } label: {
+                        Label(catalog.sonioxLoading ? "获取中…" : "获取模型", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(catalog.sonioxLoading || !aiSettings.hasSonioxKey)
+
+                    Button(testingSoniox ? "测试中…" : "测试连通") {
                         testingSoniox = true
                         sonioxTestResult = nil
                         Task {
@@ -807,7 +866,12 @@ struct AICallSettingsCard: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(testingSoniox || !aiSettings.hasSonioxKey)
-                    Spacer()
+                }
+                if let status = catalog.sonioxStatus {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(status.hasPrefix("✓") ? PhoneStyle.green : .orange)
+                        .padding(.leading, 102)
                 }
                 if let sonioxTestResult {
                     Text(sonioxTestResult)
@@ -823,13 +887,13 @@ struct AICallSettingsCard: View {
         }
     }
 
-    // MARK: Card 3 — Deepgram Nova-3
+    // MARK: Card 3 — Deepgram
 
     private var deepgramCard: some View {
         let active = aiSettings.isUsingDeepgram
         return modelCard(
-            title: "Deepgram Nova-3",
-            subtitle: "备选极速语音识别",
+            title: "Deepgram 语音识别",
+            subtitle: "备选极速语音识别（支持 Nova-3 等流式模型）",
             icon: "waveform",
             highlighted: active,
             accentColor: PhoneStyle.green,
@@ -858,9 +922,37 @@ struct AICallSettingsCard: View {
             }
         ) {
             if showDeepgram || active {
-                row("Deepgram Key") {
-                    SecureField("粘贴 Deepgram API Key", text: $aiSettings.deepgramKey)
-                        .textFieldStyle(.roundedBorder)
+                VStack(alignment: .leading, spacing: 8) {
+                    row("Deepgram Key") {
+                        SecureField("粘贴 Deepgram API Key", text: $aiSettings.deepgramKey)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    row("识别模型") {
+                        ModelPickerField(
+                            selection: $aiSettings.deepgramModel,
+                            placeholder: "nova-3",
+                            recommended: catalog.deepgramModels,
+                            all: catalog.deepgramModels,
+                            presets: ["nova-3", "nova-3-general", "nova-2", "nova-2-phonecall"],
+                            recommendedTitle: "流式识别模型",
+                            onFetch: { Task { await catalog.fetchDeepgram(key: aiSettings.deepgramKey) } }
+                        )
+                        Button {
+                            Task { await catalog.fetchDeepgram(key: aiSettings.deepgramKey) }
+                        } label: {
+                            Label(catalog.deepgramLoading ? "获取中…" : "获取模型", systemImage: "arrow.clockwise")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(catalog.deepgramLoading || !aiSettings.hasDeepgramKey)
+                    }
+                    if let status = catalog.deepgramStatus {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(status.hasPrefix("✓") ? PhoneStyle.green : .orange)
+                            .padding(.leading, 102)
+                    }
                 }
             }
         }
@@ -902,14 +994,43 @@ struct AICallSettingsCard: View {
                     row("Gemini Key") {
                         SecureField("AIza…", text: $aiSettings.geminiKey)
                             .textFieldStyle(.roundedBorder)
+                        Button {
+                            Task { await catalog.fetchGemini(key: aiSettings.geminiKey) }
+                        } label: {
+                            Label(catalog.geminiLoading ? "获取中…" : "获取模型", systemImage: "arrow.clockwise")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(catalog.geminiLoading || !aiSettings.hasGeminiKey)
+                    }
+                    if let status = catalog.geminiStatus {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(status.hasPrefix("✓") ? PhoneStyle.green : .orange)
+                            .padding(.leading, 102)
                     }
                     row("实时语音模型") {
-                        TextField("gemini-3.8-live", text: $aiSettings.geminiModel)
-                            .textFieldStyle(.roundedBorder)
+                        ModelPickerField(
+                            selection: $aiSettings.geminiModel,
+                            placeholder: "gemini-3.8-live",
+                            recommended: catalog.geminiLiveModels,
+                            all: catalog.geminiAllModels,
+                            presets: ["gemini-3.8-live", "gemini-2.5-flash-native-audio-preview", "gemini-2.0-flash-live-001"],
+                            recommendedTitle: "支持实时语音的模型",
+                            onFetch: { Task { await catalog.fetchGemini(key: aiSettings.geminiKey) } }
+                        )
                     }
                     row("概要文字模型") {
-                        TextField("gemini-flash-latest", text: $aiSettings.geminiTextModel)
-                            .textFieldStyle(.roundedBorder)
+                        ModelPickerField(
+                            selection: $aiSettings.geminiTextModel,
+                            placeholder: "gemini-flash-latest",
+                            recommended: catalog.geminiTextModels,
+                            all: catalog.geminiAllModels,
+                            presets: ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-pro"],
+                            recommendedTitle: "文字总结模型",
+                            onFetch: { Task { await catalog.fetchGemini(key: aiSettings.geminiKey) } }
+                        )
                     }
                     row("AI 的声音") {
                         Picker("", selection: $aiSettings.geminiVoice) {
@@ -937,8 +1058,8 @@ struct AICallSettingsCard: View {
             }
         }()
         return modelCard(
-            title: "扩展人声与极速意译（可选）",
-            subtitle: "搭配 Soniox / Deepgram 接力时，可换 Cartesia / ElevenLabs 人声或 Groq 意译",
+            title: "扩展人声与第三方意译（可选）",
+            subtitle: "搭配 Soniox / Deepgram 接力时，可换 Cartesia / ElevenLabs 人声或 Groq / OpenRouter 等意译接口",
             icon: "slider.horizontal.3",
             highlighted: customTTS || customMT,
             accentColor: .blue,
@@ -988,13 +1109,55 @@ struct AICallSettingsCard: View {
                     }
                     Divider().padding(.vertical, 2)
                     row("第三方意译地址") {
-                        TextField("可选：Groq / Cerebras 兼容地址（留空则用 OpenAI）", text: $aiSettings.cascadeMTBaseURL)
+                        TextField("可选：Groq / Cerebras / OpenRouter 等兼容地址（留空则用 OpenAI）", text: $aiSettings.cascadeMTBaseURL)
                             .textFieldStyle(.roundedBorder)
                     }
                     if !aiSettings.cascadeMTBaseURL.trimmingCharacters(in: .whitespaces).isEmpty {
                         row("第三方意译 Key") {
                             SecureField("第三方意译 API Key", text: $aiSettings.cascadeMTKey)
                                 .textFieldStyle(.roundedBorder)
+                        }
+                        row("第三方意译模型") {
+                            ModelPickerField(
+                                selection: $aiSettings.cascadeMTModel,
+                                placeholder: "llama-3.3-70b-versatile",
+                                recommended: catalog.customMTModels,
+                                all: catalog.customMTModels,
+                                presets: ["llama-3.3-70b-versatile", "qwen-qwq-32b", "gpt-5.4-nano"],
+                                recommendedTitle: "已获取的第三方模型",
+                                onFetch: {
+                                    Task {
+                                        await catalog.fetchCustomMT(
+                                            base: aiSettings.cascadeMTBaseURL,
+                                            key: aiSettings.cascadeMTKey,
+                                            fallbackBase: aiSettings.trimmedBase,
+                                            fallbackKey: aiSettings.apiKey
+                                        )
+                                    }
+                                }
+                            )
+                            Button {
+                                Task {
+                                    await catalog.fetchCustomMT(
+                                        base: aiSettings.cascadeMTBaseURL,
+                                        key: aiSettings.cascadeMTKey,
+                                        fallbackBase: aiSettings.trimmedBase,
+                                        fallbackKey: aiSettings.apiKey
+                                    )
+                                }
+                            } label: {
+                                Label(catalog.customMTLoading ? "获取中…" : "获取模型", systemImage: "arrow.clockwise")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(catalog.customMTLoading)
+                        }
+                        if let status = catalog.customMTStatus {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(status.hasPrefix("✓") ? PhoneStyle.green : .orange)
+                                .padding(.leading, 102)
                         }
                     }
                 }
@@ -1175,6 +1338,77 @@ struct AICallSettingsCard: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 92, alignment: .leading)
             content()
+        }
+    }
+}
+
+/// Editable model text field paired with a live-fetched dropdown menu so users
+/// can either pick from real API models or type any custom model ID freely.
+private struct ModelPickerField: View {
+    @Binding var selection: String
+    let placeholder: String
+    let recommended: [String]
+    let all: [String]
+    let presets: [String]
+    let recommendedTitle: String
+    let onFetch: () -> Void
+
+    private var primaryOptions: [String] {
+        if !recommended.isEmpty { return recommended }
+        if !all.isEmpty { return Array(all.prefix(25)) }
+        return presets
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            TextField(placeholder, text: $selection)
+                .textFieldStyle(.roundedBorder)
+
+            Menu {
+                Section(recommended.isEmpty && all.isEmpty ? "常用模型（点「获取模型」拉取账号真实列表）" : recommendedTitle) {
+                    ForEach(primaryOptions, id: \.self) { model in
+                        Button {
+                            selection = model
+                        } label: {
+                            if selection == model {
+                                Label(model, systemImage: "checkmark")
+                            } else {
+                                Text(model)
+                            }
+                        }
+                    }
+                }
+
+                if all.count > primaryOptions.count {
+                    Divider()
+                    Menu("查看全部可用模型（\(all.count) 个）") {
+                        ForEach(all, id: \.self) { model in
+                            Button {
+                                selection = model
+                            } label: {
+                                if selection == model {
+                                    Label(model, systemImage: "checkmark")
+                                } else {
+                                    Text(model)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+                Button {
+                    onFetch()
+                } label: {
+                    Label("立即刷新模型列表", systemImage: "arrow.clockwise")
+                }
+            } label: {
+                Text(all.isEmpty ? "选模型" : "选模型 (\(all.count))")
+                    .font(.caption)
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .fixedSize()
         }
     }
 }

@@ -131,6 +131,19 @@ enum SelfTest {
         precondition((sonioxCfg["language_hints_strict"] as? Bool) == true)
         let sonioxTerms = (sonioxCfg["context"] as? [String: Any])?["terms"] as? [String] ?? []
         precondition(sonioxTerms == ["Wei", "发货", "报关", "Roy"])
+        // Verify live model catalog parsers across OpenAI, Soniox, Deepgram, Gemini
+        let oaiSample = Data(#"{"data":[{"id":"gpt-realtime-2.1"},{"id":"gpt-5.4-nano"},{"id":"whisper-1"}]}"#.utf8)
+        let oaiIDs = AIModelCatalog.parseOpenAICompatibleModels(oaiSample)
+        let oaiCat = AIModelCatalog.categorizeOpenAIModels(oaiIDs)
+        precondition(oaiCat.realtime == ["gpt-realtime-2.1"] && oaiCat.text == ["gpt-5.4-nano"])
+        let sxSample = Data(#"{"models":[{"id":"stt-rt-v6","transcription_mode":"real_time"},{"id":"stt-async-v6","transcription_mode":"async"}]}"#.utf8)
+        let sxParsed = AIModelCatalog.parseSonioxModels(sxSample)
+        precondition(sxParsed.realtime == ["stt-rt-v6"] && sxParsed.all.count == 2)
+        let dgSample = Data(#"{"stt":[{"canonical_name":"nova-3-general","streaming":true},{"canonical_name":"whisper-batch","streaming":false}]}"#.utf8)
+        precondition(AIModelCatalog.parseDeepgramModels(dgSample) == ["nova-3-general"])
+        let gmSample = Data(#"{"models":[{"name":"models/gemini-3.8-live","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}]}"#.utf8)
+        let gmParsed = AIModelCatalog.parseGeminiModels(gmSample)
+        precondition(gmParsed.live == ["gemini-3.8-live"] && gmParsed.text == ["gemini-2.5-flash"])
         print("DJOneHubNotifier self-test passed")
     }
 }
