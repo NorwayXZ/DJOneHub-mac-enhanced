@@ -115,6 +115,21 @@ struct AICallPanel: View {
                 PreviousCallBanner(record: prev)
                     .frame(maxWidth: 480)
             }
+
+            // Always show which model/pipeline will run when AI starts
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(aiSettings.activeMissingKeyWarning == nil && aiSettings.isConfigured ? PhoneStyle.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text("当前已选模型：\(aiSettings.activeModelBadgeText)")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(Color.primary.opacity(0.06)))
+
             if connected {
                 HStack(spacing: 10) {
                     CallLanguagePickerView()
@@ -135,7 +150,11 @@ struct AICallPanel: View {
                 }
                 .disabled(!aiSettings.isConfigured)
 
-                if !aiSettings.isConfigured {
+                if let warn = aiSettings.activeMissingKeyWarning {
+                    Text(warn)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else if !aiSettings.isConfigured {
                     Text("在 设置 › AI 通话助手 填好 API Key 后可用")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -165,7 +184,7 @@ struct AICallWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Top live controls ribbon
+            // Top live controls ribbon (Row 1: permanent active model badge + live state; Row 2: controls)
             controlBar
 
             if let error = ai.lastError {
@@ -195,7 +214,7 @@ struct AICallWorkspaceView: View {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 10) {
                                 if ai.captions.isEmpty {
-                                    Text("AI 同传已就绪（\(ai.activeEngineBadge)）：你直接说中文，客户那边马上听到地道\(ai.language.name)；客户开口后中文也会实时显示在这里。")
+                                    Text("AI 同传已就绪（当前模型：\(ai.activeEngineBadge.isEmpty ? aiSettings.activeModelBadgeText : ai.activeEngineBadge)）：你直接说中文，客户那边马上听到地道\(ai.language.name)；客户开口后中文也会实时显示在这里。")
                                         .font(.callout)
                                         .foregroundStyle(.secondary)
                                         .padding(.top, 20)
@@ -274,23 +293,46 @@ struct AICallWorkspaceView: View {
     }
 
     private var controlBar: some View {
-        VStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
+            // Row 1: Permanent active model indicator + live speaking phase (never hides the model name!)
             HStack(spacing: 8) {
-                if !ai.phase.isEmpty {
-                    Label(ai.phase, systemImage: ai.directMicPassthrough ? "mic.fill" : "waveform")
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(ai.isOn ? PhoneStyle.green : Color.secondary)
+                        .frame(width: 7, height: 7)
+                    Text(ai.isOn
+                         ? "运行中 · \(ai.activeEngineBadge.isEmpty ? aiSettings.activeModelShortName : ai.activeEngineBadge)"
+                         : "已暂停 · \(aiSettings.activeModelShortName)")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(ai.directMicPassthrough ? Color.orange : PhoneStyle.green)
+                        .foregroundStyle(ai.isOn ? PhoneStyle.green : .secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill((ai.isOn ? PhoneStyle.green : Color.secondary).opacity(0.14))
+                )
+
+                if !ai.phase.isEmpty {
+                    let highlight = ai.directMicPassthrough || ai.holdingLongSentence
+                    Label(ai.phase, systemImage: ai.directMicPassthrough ? "mic.fill" : (ai.holdingLongSentence ? "text.bubble.fill" : "waveform"))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(highlight ? Color.orange : .primary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(
-                            Capsule().fill((ai.directMicPassthrough ? Color.orange : PhoneStyle.green).opacity(0.14))
+                            Capsule().fill(highlight ? Color.orange.opacity(0.15) : Color.primary.opacity(0.06))
                         )
                 }
 
+                Spacer()
+            }
+
+            // Row 2: Action buttons
+            HStack(spacing: 8) {
                 if ai.mode == .translate {
                     CallLanguagePickerView()
 
-                    // Headset full-duplex toggle
                     Button {
                         ai.setHeadsetMode(!aiSettings.headsetMode)
                     } label: {
@@ -305,7 +347,6 @@ struct AICallWorkspaceView: View {
                           ? "已开耳机模式：边听中文边说话不闭麦"
                           : "外放防回声中；戴上耳机后点此切换为全双工")
 
-                    // Caller original monitor volume
                     Menu {
                         Button("原声静音 (0%)") { ai.setCallerMonitorVolume(0.0) }
                         Button("轻背景原声 (18% 推荐)") { ai.setCallerMonitorVolume(0.18) }
@@ -318,7 +359,6 @@ struct AICallWorkspaceView: View {
                     .controlSize(.small)
                     .help("调节客户原声在你耳机里的背景音量")
 
-                    // Direct raw voice passthrough toggle
                     Button {
                         ai.setDirectMicPassthrough(!ai.directMicPassthrough)
                     } label: {
@@ -331,7 +371,6 @@ struct AICallWorkspaceView: View {
                     .controlSize(.small)
                     .help("点开后直接把你的原声传给客户（例如直接说 Yes/OK 或报英文拼写），再点一次恢复同传")
 
-                    // Doubao-style long-sentence organize & translate toggle
                     Button {
                         ai.toggleLongSentenceHold()
                     } label: {
@@ -380,12 +419,6 @@ struct AICallWorkspaceView: View {
                 }
 
                 Spacer()
-            }
-            if !ai.status.isEmpty {
-                Text(ai.status)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -520,57 +553,141 @@ struct CallLanguagePickerView: View {
     }
 }
 
-// MARK: - Settings
+// MARK: - Settings (Per-Model Modular Cards + Live Active Status Banner)
 
 struct AICallSettingsCard: View {
     @EnvironmentObject private var aiSettings: AICallSettings
     @State private var testResult: String?
     @State private var testing = false
+    @State private var sonioxTestResult: String?
+    @State private var testingSoniox = false
     @State private var showingHistory = false
-    @State private var showAdvancedModels = false
+    @State private var showOpenAIAdvanced = false
+    @State private var showDeepgram = false
+    @State private var showExtras = false
+    @State private var showGemini = false
 
     private let voices = ["cedar", "marin", "ash", "coral", "sage", "verse", "alloy", "ballad", "echo", "shimmer"]
     private let geminiVoices = ["Kore", "Aoede", "Leda", "Zephyr", "Puck", "Charon", "Fenrir", "Orus"]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("打电话时让 AI 用真人般自然的口语同声传译，并自动把聊过的内容实时总结成中文谈话概要。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. TOP ACTIVE PIPELINE STATUS BANNER
+            activeStatusBanner
 
-            row("AI 引擎") {
-                Picker("", selection: $aiSettings.provider) {
-                    Text("OpenAI（推荐）").tag("openai")
-                    Text("Gemini Live").tag("gemini")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 240)
+            // 2. DEDICATED MODEL CARDS (one clear card per service/model!)
+            openAICard
+            sonioxCard
+            deepgramCard
+            geminiCard
+            extraVoiceAndMTCard
+
+            // 3. CALL EXPERIENCE & ACCENT SETTINGS
+            callExperienceCard
+        }
+        .padding(14)
+        .sheet(isPresented: $showingHistory) { AICallHistorySheet() }
+        .onAppear {
+            if aiSettings.isUsingDeepgram || aiSettings.hasDeepgramKey { showDeepgram = true }
+            if aiSettings.usesGemini || aiSettings.hasGeminiKey { showGemini = true }
+            if aiSettings.effectiveCascadeTTS != "openai" || !aiSettings.cascadeMTBaseURL.isEmpty { showExtras = true }
+        }
+    }
+
+    // MARK: Top Active Banner
+
+    private var activeStatusBanner: some View {
+        let ready = aiSettings.isConfigured && aiSettings.activeMissingKeyWarning == nil
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(ready ? PhoneStyle.green : Color.orange)
+                    .frame(width: 9, height: 9)
+                Text("当前正在使用")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(ready ? PhoneStyle.green : Color.orange)
+                Text(aiSettings.activeModelBadgeText)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(2)
                 Spacer()
+                Button(testing ? "检测中…" : "检测当前组合") {
+                    testing = true
+                    testResult = nil
+                    Task {
+                        testResult = await AICallAssistant.testConnection()
+                        testing = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(PhoneStyle.green)
+                .controlSize(.small)
+                .disabled(testing)
+
+                Button("谈话记录…") { showingHistory = true }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
 
-            if aiSettings.usesGemini {
-                row("Gemini Key") {
-                    SecureField("AIza…", text: $aiSettings.geminiKey)
-                        .textFieldStyle(.roundedBorder)
-                }
-                row("实时语音模型") {
-                    TextField("gemini-3.8-live", text: $aiSettings.geminiModel)
-                        .textFieldStyle(.roundedBorder)
-                }
-                row("概要文字模型") {
-                    TextField("gemini-flash-latest", text: $aiSettings.geminiTextModel)
-                        .textFieldStyle(.roundedBorder)
-                }
-                row("AI 的声音") {
-                    Picker("", selection: $aiSettings.geminiVoice) {
-                        ForEach(geminiVoices, id: \.self) { Text($0).tag($0) }
+            if let warn = aiSettings.activeMissingKeyWarning {
+                Label(warn, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            if let testResult {
+                let isOK = testResult.contains("正常") || testResult.contains("就绪") || testResult.contains("可用")
+                Label(testResult, systemImage: isOK ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(isOK ? PhoneStyle.green : Color.orange)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill((ready ? PhoneStyle.green : Color.orange).opacity(0.09))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder((ready ? PhoneStyle.green : Color.orange).opacity(0.35), lineWidth: 1.2)
+                )
+        )
+    }
+
+    // MARK: Card 1 — OpenAI (ChatGPT)
+
+    private var openAICard: some View {
+        let primaryActive = aiSettings.isUsingOpenAIDirectRealtime || aiSettings.isUsingOpenAISimultaneous || aiSettings.isUsingOpenAICascadeOnly
+        let assisting = aiSettings.isUsingSoniox || aiSettings.isUsingDeepgram
+        return modelCard(
+            title: "OpenAI（ChatGPT）",
+            subtitle: "核心引擎 · 负责整理意译、真人声播报与谈话概要",
+            icon: "sparkles",
+            highlighted: primaryActive,
+            accentColor: PhoneStyle.green,
+            keyConfigured: aiSettings.hasOpenAIKey,
+            headerTrailing: {
+                HStack(spacing: 6) {
+                    if primaryActive {
+                        let role = aiSettings.isUsingOpenAISimultaneous ? "正在使用 · 边说边翻" : "正在使用 · 真人声"
+                        statusPill(role, color: PhoneStyle.green)
+                    } else if assisting {
+                        statusPill("协同中 · 意译+真人声", color: .blue)
+                        Button("切回纯 OpenAI") {
+                            aiSettings.activateOpenAIRealtime()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("启用 OpenAI") {
+                            aiSettings.activateOpenAIRealtime()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(PhoneStyle.green)
+                        .controlSize(.small)
                     }
-                    .labelsHidden()
-                    .frame(width: 140)
-                    Spacer()
                 }
-            } else {
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
                 row("API Key") {
                     SecureField("sk-…", text: $aiSettings.apiKey)
                         .textFieldStyle(.roundedBorder)
@@ -579,158 +696,46 @@ struct AICallSettingsCard: View {
                     TextField("https://api.openai.com", text: $aiSettings.baseURL)
                         .textFieldStyle(.roundedBorder)
                 }
-                row("翻译模式") {
-                    Picker("", selection: $aiSettings.translateEngine) {
-                        Text("ChatGPT 真人声 · WebRTC（免额外 Key · 最自然）").tag("realtime_webrtc")
-                        Text("Soniox 超准听写 + AI 整理意译 + 真人声（口音/俚语最强）").tag("cascade")
-                        Text("OpenAI 同传模型 · WebRTC（边说边翻）").tag("simultaneous_webrtc")
+                row("AI 的声音") {
+                    Picker("", selection: $aiSettings.voice) {
+                        ForEach(voices, id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .frame(width: 340)
+                    .frame(width: 140)
+                    Text("推荐 cedar（男声）或 marin（女声）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     Spacer()
                 }
-
-                if aiSettings.translateEngine == "realtime_webrtc" {
-                    Text("使用 ChatGPT 旗舰语音模型（gpt-realtime-2.1），走低延迟 WebRTC UDP 通道，人声最像真人、口语翻译最地道，并且把你的麦克风锁死为中文识别。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 102)
-                    if !aiSettings.sonioxKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("检测到已填 Soniox Key，点此切到「Soniox 超准听写」模式") {
-                            aiSettings.translateEngine = "cascade"
-                            aiSettings.cascadeSTTProvider = "soniox"
+                if primaryActive {
+                    row("纯 OpenAI 模式") {
+                        HStack(spacing: 6) {
+                            modeButton("旗舰真人声 WebRTC", active: aiSettings.isUsingOpenAIDirectRealtime) {
+                                aiSettings.activateOpenAIRealtime()
+                            }
+                            modeButton("边说边翻同传", active: aiSettings.isUsingOpenAISimultaneous) {
+                                aiSettings.activateOpenAISimultaneous()
+                            }
                         }
-                        .font(.caption)
-                        .buttonStyle(.link)
-                        .padding(.leading, 102)
-                    }
-                    row("AI 的声音") {
-                        Picker("", selection: $aiSettings.voice) {
-                            ForEach(voices, id: \.self) { Text($0).tag($0) }
-                        }
-                        .labelsHidden()
-                        .frame(width: 140)
-                        Text("推荐 cedar（男声）或 marin（女声）")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                         Spacer()
                     }
-                    Toggle("使用 WebRTC UDP 通道（比 WebSocket 更快更稳，连不上时自动切回 WebSocket）", isOn: $aiSettings.useWebRTC)
-                        .font(.caption)
-                        .padding(.leading, 102)
-                } else if aiSettings.translateEngine == "cascade" {
-                    Text("三段接力：先用专职语音识别耳朵（推荐 Soniox stt-rt-v6）把带口音中文和各国口音/俚语外语听准 → 再由 AI 像豆包输入法一样先理顺意思并地道意译 → 最后用真人声流式播报。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 102)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        row("语音识别耳朵") {
-                            Picker("", selection: $aiSettings.cascadeSTTProvider) {
-                                Text("Soniox stt-rt-v6（重口音/俚语最强 · 推荐）").tag("soniox")
-                                Text("Deepgram Nova-3").tag("deepgram")
-                                Text("OpenAI 锁定语种听写（免额外 Key）").tag("openai")
-                            }
-                            .labelsHidden()
-                            .frame(width: 280)
-                            Spacer()
-                        }
-                        if aiSettings.cascadeSTTProvider == "soniox" {
-                            row("Soniox Key") {
-                                SecureField("粘贴你的 Soniox API Key（留空则自动用 OpenAI 听写）", text: $aiSettings.sonioxKey)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            Text("Soniox 仅需一个 Key，同时听清你的中文口音 + 客户的各国口音/俚语，并支持通话中「说长句·理顺并翻」与回声抵消。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .padding(.leading, 102)
-                        } else if aiSettings.cascadeSTTProvider == "deepgram" {
-                            row("Deepgram Key") {
-                                SecureField("粘贴 Deepgram API Key（留空则自动用 OpenAI 听写）", text: $aiSettings.deepgramKey)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        }
-                        row("整理意译模型") {
-                            TextField("gpt-5.4-nano", text: $aiSettings.cascadeMTModel)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        row("意译地址") {
-                            TextField("可选：Groq/Cerebras 兼容地址（留空则用 OpenAI）", text: $aiSettings.cascadeMTBaseURL)
-                                .textFieldStyle(.roundedBorder)
-                        }
-                        if !aiSettings.cascadeMTBaseURL.trimmingCharacters(in: .whitespaces).isEmpty {
-                            row("意译 Key") {
-                                SecureField("第三方意译 API Key", text: $aiSettings.cascadeMTKey)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        }
-                        row("人声引擎") {
-                            Picker("", selection: $aiSettings.cascadeTTSProvider) {
-                                Text("OpenAI 真人声（免额外 Key）").tag("openai")
-                                Text("Cartesia Sonic（~80ms 极速）").tag("cartesia")
-                                Text("ElevenLabs Flash（超拟真）").tag("elevenlabs")
-                            }
-                            .labelsHidden()
-                            .frame(width: 240)
-                            Spacer()
-                        }
-                        if aiSettings.cascadeTTSProvider == "openai" {
-                            row("AI 的声音") {
-                                Picker("", selection: $aiSettings.voice) {
-                                    ForEach(voices, id: \.self) { Text($0).tag($0) }
-                                }
-                                .labelsHidden()
-                                .frame(width: 140)
-                                Text("推荐 cedar 或 marin")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                        } else if aiSettings.cascadeTTSProvider == "cartesia" {
-                            row("Cartesia Key") {
-                                SecureField("Cartesia API Key", text: $aiSettings.cartesiaKey)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            row("Voice ID") {
-                                TextField("可选：留空使用默认自然人声", text: $aiSettings.cartesiaVoiceID)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        } else if aiSettings.cascadeTTSProvider == "elevenlabs" {
-                            row("Eleven Key") {
-                                SecureField("ElevenLabs API Key", text: $aiSettings.elevenLabsKey)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            row("Voice ID") {
-                                TextField("可选：留空使用默认自然人声", text: $aiSettings.elevenLabsVoiceID)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                        }
-                    }
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
-                } else {
-                    Text("使用 OpenAI 专职同传模型（gpt-realtime-translate）边说边翻，支持 WebRTC UDP 通道；声音偏直译，追求像真人说话请用「ChatGPT 真人声」或「Soniox 超准听写」。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 102)
-                    Toggle("使用 WebRTC UDP 通道（连不上自动切回 WebSocket）", isOn: $aiSettings.useWebRTC)
+                    Toggle("使用 WebRTC UDP 通道（更快更稳，连不上自动回退 WebSocket）", isOn: $aiSettings.useWebRTC)
                         .font(.caption)
                         .padding(.leading, 102)
                 }
 
-                row("概要文字模型") {
-                    TextField("gpt-5.4-mini", text: $aiSettings.textModel)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                DisclosureGroup("高级语音模型设置", isExpanded: $showAdvancedModels) {
+                DisclosureGroup("OpenAI 模型版本（一般保持默认即可）", isExpanded: $showOpenAIAdvanced) {
                     VStack(alignment: .leading, spacing: 8) {
                         row("实时语音模型") {
                             TextField("gpt-realtime-2.1", text: $aiSettings.realtimeModel)
                                 .textFieldStyle(.roundedBorder)
                         }
-                        row("Soniox 模型") {
-                            TextField("stt-rt-v6", text: $aiSettings.sonioxModel)
+                        row("整理意译模型") {
+                            TextField("gpt-5.4-nano", text: $aiSettings.cascadeMTModel)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        row("谈话概要模型") {
+                            TextField("gpt-5.4-mini", text: $aiSettings.textModel)
                                 .textFieldStyle(.roundedBorder)
                         }
                     }
@@ -738,8 +743,272 @@ struct AICallSettingsCard: View {
                 }
                 .font(.caption)
             }
+        }
+    }
 
-            Divider().padding(.vertical, 2)
+    // MARK: Card 2 — Soniox (Always visible dedicated card!)
+
+    private var sonioxCard: some View {
+        let active = aiSettings.isUsingSoniox
+        return modelCard(
+            title: "Soniox 语音识别",
+            subtitle: "专克中文地方口音、英文各国口音/俚语和电话音质（推荐搭配 OpenAI）",
+            icon: "ear.and.waveform",
+            highlighted: active,
+            accentColor: PhoneStyle.green,
+            keyConfigured: aiSettings.hasSonioxKey,
+            headerTrailing: {
+                HStack(spacing: 6) {
+                    if active {
+                        statusPill("正在使用中", color: PhoneStyle.green)
+                        Button("停用") {
+                            aiSettings.activateOpenAIRealtime()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("启用 Soniox") {
+                            aiSettings.activateSoniox()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(PhoneStyle.green)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                row("Soniox Key") {
+                    SecureField("在这里粘贴你的 Soniox API Key", text: $aiSettings.sonioxKey)
+                        .textFieldStyle(.roundedBorder)
+                }
+                row("识别模型") {
+                    TextField("stt-rt-v6", text: $aiSettings.sonioxModel)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 180)
+                    Button(testingSoniox ? "测试中…" : "测试 Soniox") {
+                        testingSoniox = true
+                        sonioxTestResult = nil
+                        Task {
+                            let res = await FastCascadeSession.testSonioxConnection(
+                                key: aiSettings.sonioxKey,
+                                model: aiSettings.sonioxModel
+                            )
+                            switch res {
+                            case .ok(let ms):
+                                let m = aiSettings.sonioxModel.isEmpty ? "stt-rt-v6" : aiSettings.sonioxModel
+                                sonioxTestResult = "✓ Soniox \(m) 连通正常（\(ms) ms）"
+                            case .fail(let msg):
+                                sonioxTestResult = "✕ \(msg)"
+                            }
+                            testingSoniox = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(testingSoniox || !aiSettings.hasSonioxKey)
+                    Spacer()
+                }
+                if let sonioxTestResult {
+                    Text(sonioxTestResult)
+                        .font(.caption)
+                        .foregroundStyle(sonioxTestResult.hasPrefix("✓") ? PhoneStyle.green : .orange)
+                        .padding(.leading, 102)
+                }
+                Text("点击右上角「启用 Soniox」后，通话时你和客户的声音都先由 Soniox 听写（支持双向回声抵消和「说长句」），再交由 OpenAI 理顺意思并用真人声播出。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 102)
+            }
+        }
+    }
+
+    // MARK: Card 3 — Deepgram Nova-3
+
+    private var deepgramCard: some View {
+        let active = aiSettings.isUsingDeepgram
+        return modelCard(
+            title: "Deepgram Nova-3",
+            subtitle: "备选极速语音识别",
+            icon: "waveform",
+            highlighted: active,
+            accentColor: PhoneStyle.green,
+            keyConfigured: aiSettings.hasDeepgramKey,
+            headerTrailing: {
+                HStack(spacing: 6) {
+                    if active {
+                        statusPill("正在使用中", color: PhoneStyle.green)
+                        Button("停用") { aiSettings.activateOpenAIRealtime() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    } else {
+                        Button(showDeepgram ? "收起" : "配置") {
+                            withAnimation(.easeInOut(duration: 0.15)) { showDeepgram.toggle() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("启用 Deepgram") {
+                            showDeepgram = true
+                            aiSettings.activateDeepgram()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        ) {
+            if showDeepgram || active {
+                row("Deepgram Key") {
+                    SecureField("粘贴 Deepgram API Key", text: $aiSettings.deepgramKey)
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+        }
+    }
+
+    // MARK: Card 4 — Gemini Live
+
+    private var geminiCard: some View {
+        let active = aiSettings.usesGemini
+        return modelCard(
+            title: "Gemini Live",
+            subtitle: "Google 实时双向语音模型（独立替代 OpenAI）",
+            icon: "sparkle",
+            highlighted: active,
+            accentColor: PhoneStyle.green,
+            keyConfigured: aiSettings.hasGeminiKey,
+            headerTrailing: {
+                HStack(spacing: 6) {
+                    if active {
+                        statusPill("正在使用中", color: PhoneStyle.green)
+                    } else {
+                        Button(showGemini ? "收起" : "配置") {
+                            withAnimation(.easeInOut(duration: 0.15)) { showGemini.toggle() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("启用 Gemini") {
+                            showGemini = true
+                            aiSettings.activateGemini()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        ) {
+            if showGemini || active {
+                VStack(alignment: .leading, spacing: 8) {
+                    row("Gemini Key") {
+                        SecureField("AIza…", text: $aiSettings.geminiKey)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    row("实时语音模型") {
+                        TextField("gemini-3.8-live", text: $aiSettings.geminiModel)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    row("概要文字模型") {
+                        TextField("gemini-flash-latest", text: $aiSettings.geminiTextModel)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    row("AI 的声音") {
+                        Picker("", selection: $aiSettings.geminiVoice) {
+                            ForEach(geminiVoices, id: \.self) { Text($0).tag($0) }
+                        }
+                        .labelsHidden()
+                        .frame(width: 140)
+                        Spacer()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Card 5 — Optional Extra Voice / Fast MT (Cartesia / ElevenLabs / Groq)
+
+    private var extraVoiceAndMTCard: some View {
+        let customTTS = aiSettings.effectiveCascadeTTS != "openai"
+        let customMT = !aiSettings.cascadeMTBaseURL.trimmingCharacters(in: .whitespaces).isEmpty
+        let ttsBadge: String = {
+            switch aiSettings.effectiveCascadeTTS {
+            case "cartesia": return "人声：Cartesia"
+            case "elevenlabs": return "人声：ElevenLabs"
+            default: return "人声：OpenAI 默认"
+            }
+        }()
+        return modelCard(
+            title: "扩展人声与极速意译（可选）",
+            subtitle: "搭配 Soniox / Deepgram 接力时，可换 Cartesia / ElevenLabs 人声或 Groq 意译",
+            icon: "slider.horizontal.3",
+            highlighted: customTTS || customMT,
+            accentColor: .blue,
+            keyConfigured: customTTS || customMT,
+            hideUnconfiguredTag: true,
+            headerTrailing: {
+                HStack(spacing: 6) {
+                    statusPill(ttsBadge, color: customTTS ? .blue : .secondary)
+                    Button(showExtras ? "收起" : "展开设置") {
+                        withAnimation(.easeInOut(duration: 0.15)) { showExtras.toggle() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        ) {
+            if showExtras {
+                VStack(alignment: .leading, spacing: 8) {
+                    row("人声引擎") {
+                        Picker("", selection: $aiSettings.cascadeTTSProvider) {
+                            Text("OpenAI 真人声（免额外 Key）").tag("openai")
+                            Text("Cartesia Sonic（~80ms 极速）").tag("cartesia")
+                            Text("ElevenLabs Flash（超拟真）").tag("elevenlabs")
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
+                        Spacer()
+                    }
+                    if aiSettings.cascadeTTSProvider == "cartesia" {
+                        row("Cartesia Key") {
+                            SecureField("Cartesia API Key", text: $aiSettings.cartesiaKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        row("Voice ID") {
+                            TextField("可选：留空使用默认自然人声", text: $aiSettings.cartesiaVoiceID)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    } else if aiSettings.cascadeTTSProvider == "elevenlabs" {
+                        row("Eleven Key") {
+                            SecureField("ElevenLabs API Key", text: $aiSettings.elevenLabsKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        row("Voice ID") {
+                            TextField("可选：留空使用默认自然人声", text: $aiSettings.elevenLabsVoiceID)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    Divider().padding(.vertical, 2)
+                    row("第三方意译地址") {
+                        TextField("可选：Groq / Cerebras 兼容地址（留空则用 OpenAI）", text: $aiSettings.cascadeMTBaseURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    if !aiSettings.cascadeMTBaseURL.trimmingCharacters(in: .whitespaces).isEmpty {
+                        row("第三方意译 Key") {
+                            SecureField("第三方意译 API Key", text: $aiSettings.cascadeMTKey)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Card 6 — General Call & Accent Controls
+
+    private var callExperienceCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Label("通话体验与口音优化（对所有模型生效）", systemImage: "phone.badge.waveform")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
 
             Toggle("我戴着耳机（全双工：边听中文边说话不闭麦，开启近场降噪）", isOn: $aiSettings.headsetMode)
                 .font(.callout)
@@ -770,10 +1039,12 @@ struct AICallSettingsCard: View {
                 TextField("可选：填常聊的词、产品名、客户名或口音，如：发货、报价、Roy、南方口音", text: $aiSettings.glossary)
                     .textFieldStyle(.roundedBorder)
             }
-            Text("把行业词、产品名或口音特点填在这里，中文听写和英文俚语/口音识别都会明显更准。")
+            Text("填在这里的行业词、人名和口音提示，会自动喂给 Soniox / OpenAI 听写与翻译。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .padding(.leading, 102)
+
+            Divider().padding(.vertical, 2)
 
             Toggle("通话中自动滚动更新「实时谈话概要」（防忘掉前面聊的内容）", isOn: $aiSettings.autoLiveSummary)
                 .font(.callout)
@@ -787,33 +1058,121 @@ struct AICallSettingsCard: View {
             }
             Toggle("来电响几声后让 AI 自动接听，问清对方是谁、什么事", isOn: $aiSettings.autoScreenIncoming)
 
-            HStack {
-                Button(testing ? "检测中…" : "检测连接") {
-                    testing = true
-                    Task {
-                        testResult = await AICallAssistant.testConnection()
-                        testing = false
-                    }
-                }
-                .disabled(testing)
-                if let testResult {
-                    Text(testResult).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("AI 谈话记录与概要…") { showingHistory = true }
-            }
-            .sheet(isPresented: $showingHistory) { AICallHistorySheet() }
-
             Text("强烈建议商务同传时戴耳机并勾选「我戴着耳机」，客户原声不会回传，你可以随时自然插话。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
-        .padding(14)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.primary.opacity(0.03))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+                )
+        )
+    }
+
+    // MARK: Reusable Card & Pill Building Blocks
+
+    @ViewBuilder
+    private func modelCard<Trailing: View, Content: View>(
+        title: String,
+        subtitle: String,
+        icon: String,
+        highlighted: Bool,
+        accentColor: Color,
+        keyConfigured: Bool,
+        hideUnconfiguredTag: Bool = false,
+        @ViewBuilder headerTrailing: () -> Trailing,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(highlighted ? accentColor : .secondary)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.callout.weight(.semibold))
+                        if keyConfigured {
+                            Text("已填 Key")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(PhoneStyle.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(PhoneStyle.green.opacity(0.14)))
+                        } else if !hideUnconfiguredTag {
+                            Text("未填 Key")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.primary.opacity(0.07)))
+                        }
+                    }
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                headerTrailing()
+            }
+
+            content()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(highlighted ? accentColor.opacity(0.065) : Color.primary.opacity(0.03))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(highlighted ? accentColor.opacity(0.55) : Color.primary.opacity(0.09),
+                                      lineWidth: highlighted ? 1.4 : 0.8)
+                )
+        )
+    }
+
+    private func statusPill(_ text: String, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(text)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(color)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(color.opacity(0.14)))
+    }
+
+    private func modeButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if active {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption2)
+                }
+                Text(title).font(.caption)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule().fill(active ? PhoneStyle.green.opacity(0.18) : Color.primary.opacity(0.06))
+            )
+            .foregroundStyle(active ? PhoneStyle.green : .primary)
+        }
+        .buttonStyle(.plain)
     }
 
     private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 10) {
             Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
                 .frame(width: 92, alignment: .leading)
             content()
         }

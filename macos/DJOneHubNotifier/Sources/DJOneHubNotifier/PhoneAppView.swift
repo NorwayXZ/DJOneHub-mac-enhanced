@@ -320,6 +320,17 @@ struct DialPadView: View {
                     }
                     .labelsHidden()
                     .frame(width: 136)
+
+                    HStack(spacing: 4) {
+                        Circle().fill(PhoneStyle.green).frame(width: 6, height: 6)
+                        Text(aiSettings.activeModelShortName)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    .help("当前将启动的 AI 同传模型：\(aiSettings.activeModelBadgeText)")
                 }
             }
             .onChange(of: dialTarget) { newTarget in

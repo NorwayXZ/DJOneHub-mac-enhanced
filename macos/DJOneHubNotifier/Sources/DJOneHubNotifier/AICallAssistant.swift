@@ -82,6 +82,137 @@ final class AICallSettings: ObservableObject {
         return !key.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
+    // MARK: Active Model Introspection & One-Click Activation
+
+    var hasOpenAIKey: Bool { !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var hasSonioxKey: Bool { !sonioxKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var hasDeepgramKey: Bool { !deepgramKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var hasGeminiKey: Bool { !geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var hasCartesiaKey: Bool { !cartesiaKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var hasElevenLabsKey: Bool { !elevenLabsKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var effectiveCascadeSTT: String {
+        switch cascadeSTTProvider {
+        case "soniox" where hasSonioxKey: return "soniox"
+        case "deepgram" where hasDeepgramKey: return "deepgram"
+        case "openai": return "openai"
+        default:
+            if hasSonioxKey { return "soniox" }
+            if hasDeepgramKey { return "deepgram" }
+            return "openai"
+        }
+    }
+
+    var effectiveCascadeTTS: String {
+        switch cascadeTTSProvider {
+        case "cartesia" where hasCartesiaKey: return "cartesia"
+        case "elevenlabs" where hasElevenLabsKey: return "elevenlabs"
+        default: return "openai"
+        }
+    }
+
+    var isUsingSoniox: Bool { !usesGemini && translateEngine == "cascade" && cascadeSTTProvider == "soniox" }
+    var isUsingDeepgram: Bool { !usesGemini && translateEngine == "cascade" && cascadeSTTProvider == "deepgram" }
+    var isUsingOpenAIDirectRealtime: Bool { !usesGemini && translateEngine == "realtime_webrtc" }
+    var isUsingOpenAISimultaneous: Bool { !usesGemini && translateEngine == "simultaneous_webrtc" }
+    var isUsingOpenAICascadeOnly: Bool { !usesGemini && translateEngine == "cascade" && cascadeSTTProvider == "openai" }
+
+    /// Full active pipeline description shown in Settings banner & pre-call panel.
+    var activeModelBadgeText: String {
+        if usesGemini {
+            return "Gemini Live（\(geminiModel) · \(geminiVoice)）"
+        }
+        switch translateEngine {
+        case "cascade":
+            let stt: String
+            switch effectiveCascadeSTT {
+            case "soniox":
+                let m = sonioxModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                stt = "Soniox \(m.isEmpty ? "stt-rt-v6" : m)"
+            case "deepgram":
+                stt = "Deepgram Nova-3"
+            default:
+                stt = "OpenAI 听写"
+            }
+            let mt = cascadeMTModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "gpt-5.4-nano" : cascadeMTModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tts: String
+            switch effectiveCascadeTTS {
+            case "cartesia": tts = "Cartesia Sonic"
+            case "elevenlabs": tts = "ElevenLabs Flash"
+            default: tts = "OpenAI 真人声(\(voice))"
+            }
+            return "\(stt) → \(mt) → \(tts)"
+        case "simultaneous_webrtc":
+            return "OpenAI 同传（gpt-realtime-translate · \(useWebRTC ? "WebRTC" : "WS")）"
+        default:
+            return "ChatGPT 真人声（\(realtimeModel) · \(useWebRTC ? "WebRTC" : "WS") · \(voice)）"
+        }
+    }
+
+    /// Concise model name shown in compact pills (e.g. DialPad).
+    var activeModelShortName: String {
+        if usesGemini { return "Gemini Live" }
+        switch translateEngine {
+        case "cascade":
+            switch effectiveCascadeSTT {
+            case "soniox": return "Soniox + ChatGPT"
+            case "deepgram": return "Deepgram + ChatGPT"
+            default: return "OpenAI 三段接力"
+            }
+        case "simultaneous_webrtc": return "OpenAI 同传"
+        default: return "ChatGPT 真人声"
+        }
+    }
+
+    /// Actionable warning when the selected model lacks a required API key.
+    var activeMissingKeyWarning: String? {
+        if usesGemini {
+            return hasGeminiKey ? nil : "当前已启用 Gemini Live，请先在下方「Gemini Live」板块填入 Gemini Key"
+        }
+        if !hasOpenAIKey {
+            return "请先在下方「OpenAI（ChatGPT）」板块填入 API Key"
+        }
+        if translateEngine == "cascade" && cascadeSTTProvider == "soniox" && !hasSonioxKey {
+            return "已选中 Soniox，但还没填 Soniox Key（通话时会临时退回 OpenAI 听写）"
+        }
+        if translateEngine == "cascade" && cascadeSTTProvider == "deepgram" && !hasDeepgramKey {
+            return "已选中 Deepgram，但还没填 Deepgram Key（通话时会临时退回 OpenAI 听写）"
+        }
+        return nil
+    }
+
+    func activateSoniox() {
+        objectWillChange.send()
+        provider = "openai"
+        translateEngine = "cascade"
+        cascadeSTTProvider = "soniox"
+    }
+
+    func activateDeepgram() {
+        objectWillChange.send()
+        provider = "openai"
+        translateEngine = "cascade"
+        cascadeSTTProvider = "deepgram"
+    }
+
+    func activateOpenAIRealtime() {
+        objectWillChange.send()
+        provider = "openai"
+        translateEngine = "realtime_webrtc"
+    }
+
+    func activateOpenAISimultaneous() {
+        objectWillChange.send()
+        provider = "openai"
+        translateEngine = "simultaneous_webrtc"
+    }
+
+    func activateGemini() {
+        objectWillChange.send()
+        provider = "gemini"
+    }
+
     private init() {
         geminiKey = KeyFile.read("ai-gemini.key") ?? ""
         sonioxKey = KeyFile.read("ai-soniox.key") ?? ""
@@ -986,16 +1117,18 @@ final class AICallAssistant: ObservableObject {
             outbound.tag = "out"
             let sttTag: String
             switch outCfg.resolvedSTT {
-            case .soniox: sttTag = "Soniox"
-            case .deepgram: sttTag = "Deepgram"
-            case .openai: sttTag = "OpenAI听写"
+            case .soniox:
+                let m = settings.sonioxModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                sttTag = "Soniox \(m.isEmpty ? "stt-rt-v6" : m)"
+            case .deepgram: sttTag = "Deepgram Nova-3"
+            case .openai: sttTag = "OpenAI 听写"
             }
             let ttsTag = settings.cascadeTTSProvider == "cartesia" && !settings.cartesiaKey.isEmpty ? "Cartesia"
                 : settings.cascadeTTSProvider == "elevenlabs" && !settings.elevenLabsKey.isEmpty ? "ElevenLabs"
-                : "OpenAI真人声"
+                : "OpenAI(\(settings.voice))"
             let pair = InterpreterPair(inbound: inbound, outbound: outbound, language: lang, callID: callID,
                                        engineKey: engine, usesContinuousStream: false,
-                                       label: "超准听写接力 · \(sttTag)→\(ttsTag)")
+                                       label: "\(sttTag) → \(ttsTag)")
             attachWarmError(pair)
             inbound.connect()
             outbound.connect()
@@ -1051,7 +1184,7 @@ final class AICallAssistant: ObservableObject {
             outbound.tag = "out"
             let pair = InterpreterPair(inbound: inbound, outbound: outbound, language: lang, callID: callID,
                                        engineKey: engine, usesContinuousStream: false,
-                                       label: "ChatGPT 真人声 · WebRTC UDP")
+                                       label: "ChatGPT \(settings.realtimeModel) · WebRTC")
             attachWarmError(pair)
             let inSess = RealtimeVoiceSession.config(
                 model: settings.realtimeModel,
@@ -1174,7 +1307,7 @@ final class AICallAssistant: ObservableObject {
         } }
         inbound.onSaid = { [weak self, weak outbound] t in Task { @MainActor in
             self?.settle("in.said", .them, chinese: true, t)
-            self?.setPhase("\(pair.label) · 直接对话")
+            self?.setPhase("待命 · 直接对话")
             if t.count >= 2 {
                 outbound?.addContextNote("[Context only] The caller just said (Chinese meaning): \(t)")
             }
@@ -1199,7 +1332,7 @@ final class AICallAssistant: ObservableObject {
         outbound.onSaid = { [weak self, weak inbound] t in
             Task { @MainActor in
                 self?.settle("out.said", .me, outboundTranslation: true, t)
-                self?.setPhase("\(pair.label) · 直接对话")
+                self?.setPhase("待命 · 直接对话")
                 if t.count >= 2 {
                     inbound?.addContextNote("[Context only] Your client just told the caller: \(t)")
                 }
@@ -1248,7 +1381,7 @@ final class AICallAssistant: ObservableObject {
         usedModes.insert(pair.label)
         interpreterPair = pair
         updateTranslateStatus()
-        setPhase("\(pair.label) · 直接对话")
+        setPhase("待命 · 直接对话")
     }
 
     /// Graceful automatic downgrade: WebRTC UDP fails -> WebSocket; simultaneous fails -> Realtime.
@@ -1293,7 +1426,7 @@ final class AICallAssistant: ObservableObject {
         if enabled {
             setPhase("原声直说中 · 你的声音直接发给对方")
         } else {
-            setPhase("\(activeEngineBadge) · 直接对话")
+            setPhase("待命 · 直接对话")
         }
     }
 
