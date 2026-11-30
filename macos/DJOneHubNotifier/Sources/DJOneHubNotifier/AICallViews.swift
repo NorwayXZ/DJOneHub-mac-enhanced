@@ -197,109 +197,118 @@ struct AICallWorkspaceView: View {
 
             // Main two-column business call dashboard
             HStack(alignment: .top, spacing: 14) {
-                // LEFT: Live symmetric bilingual chat log
-                VStack(spacing: 0) {
-                    HStack {
-                        Label("实时双语对话", systemImage: "bubble.left.and.bubble.right.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(ai.captions.filter { $0.speaker != .note }.count) 条")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    Divider()
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 10) {
-                                if ai.captions.isEmpty {
-                                    Text("AI 同传已就绪（当前模型：\(ai.activeEngineBadge.isEmpty ? aiSettings.activeModelBadgeText : ai.activeEngineBadge)）：你直接说中文，客户那边马上听到地道\(ai.language.name)；客户开口后中文也会实时显示在这里。")
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.top, 20)
-                                        .frame(maxWidth: .infinity, alignment: .center)
-                                }
-                                ForEach(ai.captions) { c in
-                                    CallChatBubble(
-                                        who: c.speaker.label,
-                                        text: c.text,
-                                        chinese: c.chinese,
-                                        translation: c.translation,
-                                        timestamp: c.timestamp,
-                                        live: c.live
-                                    )
-                                    .id(c.id)
-                                }
-                                Color.clear.frame(height: 1).id("chat-bottom")
-                            }
-                            .padding(12)
-                        }
-                        .onChange(of: ai.captions.count) { _ in
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                proxy.scrollTo("chat-bottom", anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: ai.captions.last?.text.count ?? 0) { _ in
-                            proxy.scrollTo("chat-bottom", anchor: .bottom)
-                        }
-                        .onChange(of: ai.captions.last?.chinese?.count ?? 0) { _ in
-                            proxy.scrollTo("chat-bottom", anchor: .bottom)
-                        }
-                        .onChange(of: ai.captions.last?.translation?.count ?? 0) { _ in
-                            proxy.scrollTo("chat-bottom", anchor: .bottom)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.primary.opacity(0.035))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.7)
-                        )
-                )
-
-                // RIGHT: Pinned customer turn-end digest + live rolling business summary + previous call brief
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if ai.mode == .translate && (aiSettings.autoCustomerTurnDigest || aiSettings.customerDigestVoiceMode || ai.latestCustomerDigest != nil) {
-                            CustomerTurnDigestCard(
-                                digest: ai.latestCustomerDigest,
-                                isUpdating: ai.isDigestingCustomerTurn,
-                                voiceMode: aiSettings.customerDigestVoiceMode,
-                                onSummarizeNow: { ai.digestLatestCustomerTurnNow() }
-                            )
-                        }
-
-                        StructuredSummaryCard(
-                            summary: ai.liveSummary,
-                            fallbackText: ai.summary,
-                            title: "实时谈话概要",
-                            isUpdating: ai.isSummarizing,
-                            compact: true,
-                            onRefresh: { ai.refreshLiveSummaryNow() },
-                            onCopy: copyLiveSummary
-                        )
-
-                        if let err = ai.summaryError {
-                            Text(err)
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-
-                        if let prev = ai.previousCall {
-                            previousCallCard(prev)
-                        }
-                    }
-                }
-                .frame(minWidth: 270, idealWidth: 310, maxWidth: 340, maxHeight: .infinity)
+                chatColumn
+                summaryColumn
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .sheet(isPresented: $askingGoal) { AIGoalSheet() }
+    }
+
+    // LEFT and RIGHT columns live in their own properties: as one body the
+    // expression was too big for the CI compiler to type-check in time.
+    private var chatColumn: some View {
+        // LEFT: Live symmetric bilingual chat log
+        VStack(spacing: 0) {
+            HStack {
+                Label("实时双语对话", systemImage: "bubble.left.and.bubble.right.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(ai.captions.filter { $0.speaker != .note }.count) 条")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if ai.captions.isEmpty {
+                            Text("AI 同传已就绪（当前模型：\(ai.activeEngineBadge.isEmpty ? aiSettings.activeModelBadgeText : ai.activeEngineBadge)）：你直接说中文，客户那边马上听到地道\(ai.language.name)；客户开口后中文也会实时显示在这里。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 20)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                        ForEach(ai.captions) { c in
+                            CallChatBubble(
+                                who: c.speaker.label,
+                                text: c.text,
+                                chinese: c.chinese,
+                                translation: c.translation,
+                                timestamp: c.timestamp,
+                                live: c.live
+                            )
+                            .id(c.id)
+                        }
+                        Color.clear.frame(height: 1).id("chat-bottom")
+                    }
+                    .padding(12)
+                }
+                .onChange(of: ai.captions.count) { _ in
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo("chat-bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: ai.captions.last?.text.count ?? 0) { _ in
+                    proxy.scrollTo("chat-bottom", anchor: .bottom)
+                }
+                .onChange(of: ai.captions.last?.chinese?.count ?? 0) { _ in
+                    proxy.scrollTo("chat-bottom", anchor: .bottom)
+                }
+                .onChange(of: ai.captions.last?.translation?.count ?? 0) { _ in
+                    proxy.scrollTo("chat-bottom", anchor: .bottom)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.7)
+                )
+        )
+    }
+
+    private var summaryColumn: some View {
+        // RIGHT: Pinned customer turn-end digest + live rolling business summary + previous call brief
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if ai.mode == .translate && (aiSettings.autoCustomerTurnDigest || aiSettings.customerDigestVoiceMode || ai.latestCustomerDigest != nil) {
+                    CustomerTurnDigestCard(
+                        digest: ai.latestCustomerDigest,
+                        isUpdating: ai.isDigestingCustomerTurn,
+                        voiceMode: aiSettings.customerDigestVoiceMode,
+                        onSummarizeNow: { ai.digestLatestCustomerTurnNow() }
+                    )
+                }
+
+                StructuredSummaryCard(
+                    summary: ai.liveSummary,
+                    fallbackText: ai.summary,
+                    title: "实时谈话概要",
+                    isUpdating: ai.isSummarizing,
+                    compact: true,
+                    onRefresh: { ai.refreshLiveSummaryNow() },
+                    onCopy: copyLiveSummary
+                )
+
+                if let err = ai.summaryError {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+
+                if let prev = ai.previousCall {
+                    previousCallCard(prev)
+                }
+            }
+        }
+        .frame(minWidth: 270, idealWidth: 310, maxWidth: 340, maxHeight: .infinity)
     }
 
     private var controlBar: some View {
