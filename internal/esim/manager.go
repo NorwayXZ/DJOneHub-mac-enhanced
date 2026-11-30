@@ -3098,7 +3098,7 @@ func (m *Manager) DownloadProfile(ctx context.Context, aidHex, smdp, matchingID,
 	logger.Info("开始下载 eSIM profile",
 		"device", m.deviceID,
 		"smdp", parsedURL.Host,
-		"matchingID", matchingID,
+		"matchingID", maskMatchingID(matchingID),
 		"AID", aidHex)
 
 	installStarted := false
@@ -3121,7 +3121,7 @@ func (m *Manager) DownloadProfile(ctx context.Context, aidHex, smdp, matchingID,
 		logger.Warn("下载 eSIM profile 失败",
 			"device", m.deviceID,
 			"smdp", parsedURL.Host,
-			"matchingID", matchingID,
+			"matchingID", maskMatchingID(matchingID),
 			"AID", aidHex,
 			"freeNvram_before", beforeFreeNvramBytes,
 			"error_code", downloadErr.Code,
@@ -3607,4 +3607,13 @@ func retryWithBackoff(maxRetries int, baseDelay time.Duration, onRetry func(atte
 		return nil
 	}
 	return nil
+}
+
+// maskMatchingID keeps an activation code out of logs while leaving enough to
+// tell two codes apart.
+func maskMatchingID(id string) string {
+	if len(id) <= 8 {
+		return "****"
+	}
+	return id[:4] + "****" + id[len(id)-4:]
 }

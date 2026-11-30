@@ -31,6 +31,7 @@ import (
 	"github.com/iniwex5/vohive/internal/config"
 	"github.com/iniwex5/vohive/internal/esim"
 	"github.com/iniwex5/vohive/internal/modem"
+	"github.com/iniwex5/vohive/pkg/logger"
 	"github.com/iniwex5/vohive/pkg/smscodec"
 	"go.bug.st/serial"
 )
@@ -52,7 +53,7 @@ func webAppHandler() http.Handler {
 	})
 }
 
-const appVersion = "1.3.0-proxy-preview.105"
+const appVersion = "1.3.0-proxy-preview.106"
 
 type receivedSMS struct {
 	Sender    string    `json:"sender"`
@@ -123,7 +124,7 @@ type app struct {
 	smsStore map[string]smsStoreListing
 	// esimWriting pauses SMS and call polling while a profile is written,
 	// so the long APDU exchange has the AT channel to itself.
-	esimWriting atomic.Bool
+	esimWriting      atomic.Bool
 	smsLastPoll      time.Time
 	smsLastPollError string
 
@@ -332,6 +333,9 @@ func main() {
 		prepareServiceEnvironment()
 	}
 	platformCleanup := initPlatformRuntime()
+	// eSIM and modem libraries report failures (APDU errors, SM-DP+ codes)
+	// through this logger; without it they were silently dropped.
+	logger.UseStderrWarnings()
 	defer platformCleanup()
 
 	var port string

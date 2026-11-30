@@ -18,6 +18,18 @@ var (
 	Sugar = Log.Sugar()
 )
 
+// UseStderrWarnings sends warnings and errors to stderr, for apps that do not
+// call Setup but still want library diagnostics in their own log.
+func UseStderrWarnings() {
+	encoder := zap.NewDevelopmentEncoderConfig()
+	encoder.EncodeTime = zapcore.TimeEncoderOfLayout("2006/01/02 15:04:05")
+	core := zapcore.NewCore(zapcore.NewConsoleEncoder(encoder), zapcore.Lock(os.Stderr), zapcore.WarnLevel)
+	logMu.Lock()
+	defer logMu.Unlock()
+	Log = zap.New(core)
+	Sugar = Log.Sugar()
+}
+
 func ZapLogger() *zap.Logger {
 	logMu.RLock()
 	defer logMu.RUnlock()

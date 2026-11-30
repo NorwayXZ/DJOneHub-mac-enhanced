@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/hex"
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
 	"sync"
@@ -114,13 +115,30 @@ func (c *usbATESIMChannel) Transmit(command []byte) ([]byte, error) {
 		return transmitOnChannel(c.csim, c.channel, command)
 	}
 	cmdHex := strings.ToUpper(hex.EncodeToString(command))
-	resp, err := c.command(fmt.Sprintf(`AT+CGLA=%d,%d,"%s"`, c.channel, len(cmdHex), cmdHex), 15*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("APDU 透传失败: %w", err)
-	}
-	respHex, ok := parseUSBCGLA(resp)
-	if !ok {
-		return nil, fmt.Errorf("解析 CGLA 响应失败: %s", resp)
+	at := fmt.Sprintf(`AT+CGLA=%d,%d,"%s"`, c.channel, len(cmdHex), cmdHex)
+	var resp string
+	var respHex string
+	var ok bool
+	for attempt := 0; ; attempt++ {
+		var err error
+		resp, err = c.command(at, 15*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("APDU 透传失败: %w", err)
+		}
+		if respHex, ok = parseUSBCGLA(resp); ok {
+			break
+		}
+		// A bare ERROR means the modem got no answer from the card, seen on
+		// the last block of a profile segment, which the card takes long to
+		// install. Giving up fails the download after the SM-DP+ has already
+		// used up the code; if the card did act on the APDU, the resend only
+		// returns an error status and the download fails as it would have.
+		if attempt >= len(cglaRetryDelays) || !isBareATError(resp) {
+			log.Printf("eSIM APDU %s failed after %d tries: %s", apduHeader(command), attempt+1, strings.TrimSpace(resp))
+			return nil, fmt.Errorf("解析 CGLA 响应失败: %s", resp)
+		}
+		log.Printf("eSIM APDU %s: modem answered ERROR, retrying in %s", apduHeader(command), cglaRetryDelays[attempt])
+		time.Sleep(cglaRetryDelays[attempt])
 	}
 	out, err := hex.DecodeString(respHex)
 	if err != nil {
@@ -146,6 +164,22 @@ func (c *usbATESIMChannel) CloseLogicalChannel(channel byte) error {
 		c.channel = 0
 	}
 	return nil
+}
+
+// cglaRetryDelays: waits before resending an APDU the modem answered with a
+// bare ERROR.
+var cglaRetryDelays = []time.Duration{time.Second, 3 * time.Second}
+
+func isBareATError(resp string) bool {
+	return strings.HasSuffix(strings.TrimSpace(resp), "ERROR") && !strings.Contains(resp, "+CME") && !strings.Contains(resp, "+CGLA:")
+}
+
+// apduHeader names an APDU by CLA INS P1 P2 and length, without its data.
+func apduHeader(apdu []byte) string {
+	if len(apdu) < 4 {
+		return fmt.Sprintf("% X", apdu)
+	}
+	return fmt.Sprintf("%02X %02X %02X %02X (%d bytes)", apdu[0], apdu[1], apdu[2], apdu[3], len(apdu))
 }
 
 func parseUSBCCHO(resp string) (int, bool) {
