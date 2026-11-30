@@ -53,7 +53,7 @@ func webAppHandler() http.Handler {
 	})
 }
 
-const appVersion = "1.3.0-proxy-preview.107"
+const appVersion = "1.3.0-proxy-preview.108"
 
 type receivedSMS struct {
 	Sender    string    `json:"sender"`
@@ -197,6 +197,7 @@ type app struct {
 	lostSignalCount  int
 	lastNetworkCheck time.Time
 	lastLinkCheck    time.Time
+	lastCarrierDNS   time.Time
 	linkRadioCycled  bool
 	linkDownSince    time.Time
 }
@@ -1143,6 +1144,7 @@ func (a *app) signalRecoveryOnce() {
 		a.lostSignalCount = 0
 		a.noteRegistered()
 		a.checkModuleLink()
+		a.refreshCarrierDNS()
 	} else {
 		a.lostSignalCount++
 		if a.lostSignalCount <= 3 {

@@ -75,10 +75,38 @@ func noteSIMIMSI(imsi string) {
 	}
 }
 
+// cellularCarrierDNS holds the carrier's own resolvers from the data
+// session (AT+CGCONTRDP). The module's DHCP resolver is a LAN address, which a
+// per-app network filter on the Mac (Little Snitch, Proxifier and the like)
+// can block for this app alone; the carrier's are public, so lookups still
+// work, still over the cellular interface and still with the carrier.
+var cellularCarrierDNS atomic.Value // []string
+
+func parseCGCONTRDPDNS(resp string) []string {
+	var servers []string
+	for _, line := range strings.Split(resp, "\n") {
+		if !strings.Contains(line, "+CGCONTRDP:") {
+			continue
+		}
+		fields := strings.Split(strings.TrimSpace(line[strings.Index(line, ":")+1:]), ",")
+		// cid,bearer,apn,local_addr[.mask],gw,dns1,dns2,...
+		for i := 5; i < len(fields) && i <= 6; i++ {
+			ip := net.ParseIP(strings.Trim(strings.TrimSpace(fields[i]), `"`))
+			if ip != nil && ip.To4() != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				servers = append(servers, net.JoinHostPort(ip.String(), "53"))
+			}
+		}
+	}
+	return servers
+}
+
 func cellularDNSServers(ctx context.Context, iface string) []string {
 	servers := []string{}
 	if server, err := cellularDNSServer(ctx, iface); err == nil {
 		servers = append(servers, server)
+	}
+	if carrier, ok := cellularCarrierDNS.Load().([]string); ok {
+		servers = append(servers, carrier...)
 	}
 	if cellularHasIPv6(iface) {
 		servers = append(servers, cellularDNSv6Servers(ctx, iface)...)
@@ -150,6 +178,7 @@ func resolveCellularIPs(ctx context.Context, iface, host string) ([]net.IP, erro
 	}
 	servers := cellularDNSServers(ctx, iface)
 	if len(servers) == 0 {
+		logQuietly("cellular-dns", "cellular DNS: no resolver for %s", iface)
 		return nil, errors.New("模块尚未提供运营商 DNS，请稍后重试；不会改用宽带或国内公共 DNS")
 	}
 	ctx, cancel := context.WithTimeout(ctx, cellularDNSTimeout)
@@ -190,6 +219,7 @@ func resolveCellularIPs(ctx context.Context, iface, host string) ([]net.IP, erro
 	if len(failures) == 0 {
 		return nil, errors.New("no address for " + host)
 	}
+	logQuietly("cellular-dns", "cellular DNS failed on %s via %v: %s", iface, servers, strings.Join(failures, "; "))
 	return nil, errors.New("cellular DNS failed: " + strings.Join(failures, "; "))
 }
 
@@ -206,4 +236,20 @@ func sortIPv4First(ips []net.IP) []net.IP {
 		}
 	}
 	return sorted
+}
+
+// refreshCarrierDNS reads the carrier's resolvers while registered, every few
+// minutes and right after the data session changes.
+func (a *app) refreshCarrierDNS() {
+	if a.usbAT == nil || time.Since(a.lastCarrierDNS) < 3*time.Minute {
+		return
+	}
+	resp, err := a.usbAT.Command("AT+CGCONTRDP=1", 3*time.Second)
+	if err != nil {
+		return
+	}
+	a.lastCarrierDNS = time.Now()
+	if servers := parseCGCONTRDPDNS(resp); len(servers) > 0 {
+		cellularCarrierDNS.Store(servers)
+	}
 }

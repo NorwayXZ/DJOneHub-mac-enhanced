@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.0-proxy-preview.107</string>
+	<string>1.3.0-proxy-preview.108</string>
 	<key>CFBundleVersion</key>
-	<string>139</string>
+	<string>142</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSContactsUsageDescription</key>
