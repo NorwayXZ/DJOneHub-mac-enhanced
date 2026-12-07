@@ -1656,9 +1656,12 @@ int mavo_uac_probe_open_for_usb(
     }
     free(devices);
 
-    const UACCandidate *selected_input = NULL;
-    const UACCandidate *selected_output = NULL;
-    unsigned int match_count = 0;
+    const UACCandidate *split_input = NULL;
+    const UACCandidate *split_output = NULL;
+    unsigned int split_match_count = 0;
+    const UACCandidate *duplex_input = NULL;
+    const UACCandidate *duplex_output = NULL;
+    unsigned int duplex_match_count = 0;
     for (size_t input_index = 0; input_index < candidate_count; input_index++) {
         const UACCandidate *input = &candidates[input_index];
         if (input->input_channels != 1 || !input->supports_target_rate ||
@@ -1695,10 +1698,38 @@ int mavo_uac_probe_open_for_usb(
                     continue;
                 }
             }
-            match_count++;
-            selected_input = input;
-            selected_output = output;
+            /* When VoiceProcessingIO is active in this process (for example
+             * when AVAudioEngine prewarms during ringing), CoreAudio injects a
+             * virtual echo-reference loopback input stream onto output-only USB
+             * audio endpoints so an output-only AS Interface appears as
+             * in=1,out=1 alongside the dedicated input-only AC Interface
+             * (in=1,out=0). Prefer the dedicated split pair (input-only device
+             * paired with a distinct output device) over a self-paired match on
+             * the same physical USB modem. */
+            if (input->device_id != output->device_id &&
+                input->output_channels == 0) {
+                split_match_count++;
+                split_input = input;
+                split_output = output;
+            } else {
+                duplex_match_count++;
+                duplex_input = input;
+                duplex_output = output;
+            }
         }
+    }
+
+    const UACCandidate *selected_input = NULL;
+    const UACCandidate *selected_output = NULL;
+    unsigned int match_count = 0;
+    if (split_match_count > 0) {
+        selected_input = split_input;
+        selected_output = split_output;
+        match_count = split_match_count;
+    } else {
+        selected_input = duplex_input;
+        selected_output = duplex_output;
+        match_count = duplex_match_count;
     }
 
     if (match_count == 0) {
