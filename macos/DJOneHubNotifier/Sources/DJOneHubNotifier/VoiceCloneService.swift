@@ -322,6 +322,20 @@ private struct BiquadFilter {
         )
     }
 
+    static func lowPass(sampleRate: Double, freq: Double, q: Double = 0.7071) -> BiquadFilter {
+        let w0 = 2.0 * .pi * freq / sampleRate
+        let cosW = cos(w0)
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha
+        return BiquadFilter(
+            b0: Float(((1.0 - cosW) / 2.0) / a0),
+            b1: Float((1.0 - cosW) / a0),
+            b2: Float(((1.0 - cosW) / 2.0) / a0),
+            a1: Float((-2.0 * cosW) / a0),
+            a2: Float((1.0 - alpha) / a0)
+        )
+    }
+
     static func peakingEQ(sampleRate: Double, freq: Double, q: Double, gainDB: Double) -> BiquadFilter {
         let a = pow(10.0, gainDB / 40.0)
         let w0 = 2.0 * .pi * freq / sampleRate
@@ -427,8 +441,12 @@ final class TelephoneVoiceClarityFilter: @unchecked Sendable {
                     v = hp.process(v)
                     v = boxCut.process(v)
                     v = presence.process(v)
-                    // Gentle soft ceiling for phone clarity without harsh clipping
-                    let shaped = abs(v) > 0.85 ? tanh(v) : v
+                    // Smooth C1-continuous soft-clipper above knee=0.85 (no discontinuity cliff)
+                    let knee: Float = 0.85
+                    let mag = abs(v)
+                    let shaped: Float = mag > knee
+                        ? (v > 0 ? 1 : -1) * (knee + (1 - knee) * tanh((mag - knee) / (1 - knee)))
+                        : v
                     out[i] = Int16(max(-32_767, min(32_767, shaped * 32_767.0))).littleEndian
                 }
             }
@@ -445,12 +463,19 @@ private final class VoiceSampleBuffer: @unchecked Sendable {
     private var pcm24k = Data()
     private var samplePos = 0.0
     private var sampleBuf: [Float] = []
+    private var lastSampleRate = 0.0
+    // 4th-order Butterworth anti-aliasing low-pass (<10.5 kHz) before decimation to 24 kHz.
+    private var aaLP1: BiquadFilter?
+    private var aaLP2: BiquadFilter?
 
     func reset() {
         lock.withLock {
             pcm24k.removeAll(keepingCapacity: true)
             sampleBuf.removeAll(keepingCapacity: true)
             samplePos = 0
+            lastSampleRate = 0
+            aaLP1 = nil
+            aaLP2 = nil
         }
     }
 
@@ -460,6 +485,9 @@ private final class VoiceSampleBuffer: @unchecked Sendable {
             pcm24k.removeAll(keepingCapacity: false)
             sampleBuf.removeAll(keepingCapacity: false)
             samplePos = 0
+            lastSampleRate = 0
+            aaLP1 = nil
+            aaLP2 = nil
             return copy
         }
     }
@@ -484,6 +512,27 @@ private final class VoiceSampleBuffer: @unchecked Sendable {
         let rms = min(1.0, Double(sqrt(sumSq / Float(frames))) * 4.5)
 
         lock.withLock {
+            if sr != lastSampleRate {
+                sampleBuf.removeAll(keepingCapacity: true)
+                samplePos = 0
+                lastSampleRate = sr
+                if sr > 24_500 {
+                    // Cascade two 2nd-order sections for a steep 4th-order anti-alias rolloff
+                    // below the 12 kHz Nyquist frequency of 24 kHz output.
+                    aaLP1 = BiquadFilter.lowPass(sampleRate: sr, freq: 10_500, q: 0.5412)
+                    aaLP2 = BiquadFilter.lowPass(sampleRate: sr, freq: 10_500, q: 1.3066)
+                } else {
+                    aaLP1 = nil
+                    aaLP2 = nil
+                }
+            }
+            if var lp1 = aaLP1, var lp2 = aaLP2 {
+                for i in 0 ..< frames {
+                    mono[i] = lp2.process(lp1.process(mono[i]))
+                }
+                aaLP1 = lp1
+                aaLP2 = lp2
+            }
             sampleBuf.append(contentsOf: mono)
             let step = sr / 24_000.0
             var chunk = Data()
@@ -522,6 +571,15 @@ final class VoiceSampleRecorder: ObservableObject {
     private var timer: Timer?
     private var startedAt: Date?
     private var previewPlayer: AVAudioPlayer?
+
+    deinit {
+        timer?.invalidate()
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        previewPlayer?.stop()
+    }
 
     func startRecording() throws {
         stopPreview()

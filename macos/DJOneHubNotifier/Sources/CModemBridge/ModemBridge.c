@@ -58,6 +58,7 @@ struct MaVoModem {
 };
 
 struct MaVoVoice {
+    pthread_mutex_t interface_lock;
     IOUSBInterfaceInterface550 **interface;
     uint8_t interface_number;
     uint8_t pipe_in;
@@ -66,6 +67,58 @@ struct MaVoVoice {
     uint8_t endpoint_out;
     char last_error[256];
 };
+
+static IOUSBInterfaceInterface550 **acquire_modem_interface(
+    MaVoModem *modem,
+    uint8_t *pipe_in,
+    uint8_t *pipe_out
+) {
+    if (modem == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&modem->interface_lock);
+    IOUSBInterfaceInterface550 **interface = modem->interface;
+    if (interface != NULL) {
+        (*interface)->AddRef(interface);
+        if (pipe_in != NULL) {
+            *pipe_in = modem->pipe_in;
+        }
+        if (pipe_out != NULL) {
+            *pipe_out = modem->pipe_out;
+        }
+    }
+    pthread_mutex_unlock(&modem->interface_lock);
+    return interface;
+}
+
+static void release_usb_interface(IOUSBInterfaceInterface550 **interface) {
+    if (interface != NULL) {
+        (*interface)->Release(interface);
+    }
+}
+
+static IOUSBInterfaceInterface550 **acquire_voice_interface(
+    MaVoVoice *voice,
+    uint8_t *pipe_in,
+    uint8_t *pipe_out
+) {
+    if (voice == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&voice->interface_lock);
+    IOUSBInterfaceInterface550 **interface = voice->interface;
+    if (interface != NULL) {
+        (*interface)->AddRef(interface);
+        if (pipe_in != NULL) {
+            *pipe_in = voice->pipe_in;
+        }
+        if (pipe_out != NULL) {
+            *pipe_out = voice->pipe_out;
+        }
+    }
+    pthread_mutex_unlock(&voice->interface_lock);
+    return interface;
+}
 
 static void set_error(MaVoModem *modem, const char *message) {
     if (modem == NULL) {
@@ -225,24 +278,33 @@ static io_service_t find_known_interface(
 }
 
 static int discover_bulk_pipes(MaVoModem *modem) {
+    IOUSBInterfaceInterface550 **interface = acquire_modem_interface(modem, NULL, NULL);
+    if (interface == NULL) {
+        return MAVO_MODEM_NOT_OPEN;
+    }
     UInt8 endpoint_count = 0;
-    IOReturn result = (*modem->interface)->GetNumEndpoints(
-        modem->interface,
+    IOReturn result = (*interface)->GetNumEndpoints(
+        interface,
         &endpoint_count
     );
     if (result != kIOReturnSuccess) {
+        release_usb_interface(interface);
         set_io_error(modem, "enumerate AT endpoints", result);
         return (int)result;
     }
 
+    uint8_t pipe_in = 0;
+    uint8_t pipe_out = 0;
+    uint8_t endpoint_in = 0;
+    uint8_t endpoint_out = 0;
     for (UInt8 pipe = 1; pipe <= endpoint_count; pipe++) {
         UInt8 direction = 0;
         UInt8 number = 0;
         UInt8 transfer_type = 0;
         UInt8 interval = 0;
         UInt16 max_packet_size = 0;
-        result = (*modem->interface)->GetPipeProperties(
-            modem->interface,
+        result = (*interface)->GetPipeProperties(
+            interface,
             pipe,
             &direction,
             &number,
@@ -257,15 +319,23 @@ static int discover_bulk_pipes(MaVoModem *modem) {
             number | (direction == kUSBIn ? 0x80U : 0U)
         );
         if (direction == kUSBIn && address == MAVO_ENDPOINT_IN) {
-            modem->pipe_in = pipe;
-            modem->endpoint_in = address;
+            pipe_in = pipe;
+            endpoint_in = address;
         } else if (direction == kUSBOut && address == MAVO_ENDPOINT_OUT) {
-            modem->pipe_out = pipe;
-            modem->endpoint_out = address;
+            pipe_out = pipe;
+            endpoint_out = address;
         }
     }
+    release_usb_interface(interface);
 
-    if (modem->pipe_in == 0 || modem->pipe_out == 0) {
+    pthread_mutex_lock(&modem->interface_lock);
+    modem->pipe_in = pipe_in;
+    modem->pipe_out = pipe_out;
+    modem->endpoint_in = endpoint_in;
+    modem->endpoint_out = endpoint_out;
+    pthread_mutex_unlock(&modem->interface_lock);
+
+    if (pipe_in == 0 || pipe_out == 0) {
         set_error(modem, "AT interface 2 does not expose bulk IN 0x84 / OUT 0x03");
         return MAVO_MODEM_NOT_FOUND;
     }
@@ -273,24 +343,33 @@ static int discover_bulk_pipes(MaVoModem *modem) {
 }
 
 static int discover_voice_bulk_pipes(MaVoVoice *voice) {
+    IOUSBInterfaceInterface550 **interface = acquire_voice_interface(voice, NULL, NULL);
+    if (interface == NULL) {
+        return MAVO_MODEM_NOT_OPEN;
+    }
     UInt8 endpoint_count = 0;
-    IOReturn result = (*voice->interface)->GetNumEndpoints(
-        voice->interface,
+    IOReturn result = (*interface)->GetNumEndpoints(
+        interface,
         &endpoint_count
     );
     if (result != kIOReturnSuccess) {
+        release_usb_interface(interface);
         set_voice_io_error(voice, "enumerate voice endpoints", result);
         return (int)result;
     }
 
+    uint8_t pipe_in = 0;
+    uint8_t pipe_out = 0;
+    uint8_t endpoint_in = 0;
+    uint8_t endpoint_out = 0;
     for (UInt8 pipe = 1; pipe <= endpoint_count; pipe++) {
         UInt8 direction = 0;
         UInt8 number = 0;
         UInt8 transfer_type = 0;
         UInt8 interval = 0;
         UInt16 max_packet_size = 0;
-        result = (*voice->interface)->GetPipeProperties(
-            voice->interface,
+        result = (*interface)->GetPipeProperties(
+            interface,
             pipe,
             &direction,
             &number,
@@ -304,16 +383,24 @@ static int discover_voice_bulk_pipes(MaVoVoice *voice) {
         uint8_t address = (uint8_t)(
             number | (direction == kUSBIn ? 0x80U : 0U)
         );
-        if (direction == kUSBIn && voice->pipe_in == 0) {
-            voice->pipe_in = pipe;
-            voice->endpoint_in = address;
-        } else if (direction == kUSBOut && voice->pipe_out == 0) {
-            voice->pipe_out = pipe;
-            voice->endpoint_out = address;
+        if (direction == kUSBIn && pipe_in == 0) {
+            pipe_in = pipe;
+            endpoint_in = address;
+        } else if (direction == kUSBOut && pipe_out == 0) {
+            pipe_out = pipe;
+            endpoint_out = address;
         }
     }
+    release_usb_interface(interface);
 
-    if (voice->pipe_in == 0 || voice->pipe_out == 0) {
+    pthread_mutex_lock(&voice->interface_lock);
+    voice->pipe_in = pipe_in;
+    voice->pipe_out = pipe_out;
+    voice->endpoint_in = endpoint_in;
+    voice->endpoint_out = endpoint_out;
+    pthread_mutex_unlock(&voice->interface_lock);
+
+    if (pipe_in == 0 || pipe_out == 0) {
         snprintf(
             voice->last_error,
             sizeof(voice->last_error),
@@ -433,7 +520,7 @@ int mavo_modem_open_for_location(MaVoModem *modem, uint32_t required_location_id
     if (modem == NULL) {
         return MAVO_MODEM_NOT_OPEN;
     }
-    if (modem->interface != NULL) {
+    if (mavo_modem_is_open(modem)) {
         return MAVO_MODEM_OK;
     }
 
@@ -492,6 +579,12 @@ int mavo_modem_open_for_location(MaVoModem *modem, uint32_t required_location_id
     }
 
     pthread_mutex_lock(&modem->interface_lock);
+    if (modem->interface != NULL) {
+        pthread_mutex_unlock(&modem->interface_lock);
+        (*interface)->USBInterfaceClose(interface);
+        (*interface)->Release(interface);
+        return MAVO_MODEM_OK;
+    }
     modem->interface = interface;
     modem->vendor_id = vendor_id;
     modem->product_id = product_id;
@@ -529,19 +622,24 @@ int mavo_modem_interrupt_read(MaVoModem *modem) {
     }
 
     pthread_mutex_lock(&modem->interface_lock);
-    if (modem->interface == NULL) {
+    IOUSBInterfaceInterface550 **interface = modem->interface;
+    if (interface == NULL) {
         pthread_mutex_unlock(&modem->interface_lock);
         return MAVO_MODEM_NOT_OPEN;
     }
     modem->interruptible_read_cancelled = 1;
-    IOReturn result = kIOReturnSuccess;
-    if (modem->interruptible_read_active && modem->pipe_in != 0) {
-        result = (*modem->interface)->AbortPipe(
-            modem->interface,
-            modem->pipe_in
-        );
+    uint8_t pipe_in = modem->pipe_in;
+    int should_abort = modem->interruptible_read_active && pipe_in != 0;
+    if (should_abort) {
+        (*interface)->AddRef(interface);
     }
     pthread_mutex_unlock(&modem->interface_lock);
+
+    IOReturn result = kIOReturnSuccess;
+    if (should_abort) {
+        result = (*interface)->AbortPipe(interface, pipe_in);
+        release_usb_interface(interface);
+    }
     return result == kIOReturnSuccess ? MAVO_MODEM_OK : (int)result;
 }
 
@@ -688,9 +786,17 @@ static int modem_command_internal(
     }
     memcpy(wire_command, command, command_length);
     wire_command[command_length] = '\r';
-    IOReturn result = (*modem->interface)->WritePipeTO(
-        modem->interface,
-        modem->pipe_out,
+    uint8_t pipe_in = 0;
+    uint8_t pipe_out = 0;
+    IOUSBInterfaceInterface550 **interface = acquire_modem_interface(modem, &pipe_in, &pipe_out);
+    if (interface == NULL || pipe_in == 0 || pipe_out == 0) {
+        release_usb_interface(interface);
+        free(wire_command);
+        return MAVO_MODEM_NOT_OPEN;
+    }
+    IOReturn result = (*interface)->WritePipeTO(
+        interface,
+        pipe_out,
         wire_command,
         (UInt32)(command_length + 1),
         1000,
@@ -698,6 +804,7 @@ static int modem_command_internal(
     );
     free(wire_command);
     if (result != kIOReturnSuccess) {
+        release_usb_interface(interface);
         set_io_error(modem, "send AT command", result);
         /* The device may have accepted a partial command. Reconnect before
          * another command can consume a delayed result from this stream. */
@@ -721,9 +828,9 @@ static int modem_command_internal(
         }
         size_t available = output_capacity - used - 1;
         UInt32 received = available > UINT32_MAX ? UINT32_MAX : (UInt32)available;
-        result = (*modem->interface)->ReadPipeTO(
-            modem->interface,
-            modem->pipe_in,
+        result = (*interface)->ReadPipeTO(
+            interface,
+            pipe_in,
             output + used,
             &received,
             slice_ms,
@@ -732,6 +839,7 @@ static int modem_command_internal(
         if (result == kIOReturnSuccess) {
             if ((size_t)received > available) {
                 output[used] = '\0';
+                release_usb_interface(interface);
                 set_error(modem, "AT interface reported an invalid response length");
                 mavo_modem_close(modem);
                 return (int)kIOReturnOverrun;
@@ -746,6 +854,7 @@ static int modem_command_internal(
             used += received;
             output[used] = '\0';
             if (response_is_complete(output, include_call_results)) {
+                release_usb_interface(interface);
                 set_error(modem, NULL);
                 return MAVO_MODEM_OK;
             }
@@ -754,11 +863,14 @@ static int modem_command_internal(
         if (is_timeout(result)) {
             continue;
         }
+        release_usb_interface(interface);
         set_io_error(modem, "read AT response", result);
         /* A failed command transaction leaves stream framing unknowable. */
         mavo_modem_close(modem);
         return (int)result;
     }
+
+    release_usb_interface(interface);
 
     output[used] = '\0';
     if (used + 1 >= output_capacity) {
@@ -819,6 +931,8 @@ static int buffer_contains_prompt(const char *buffer) {
 
 static int read_until_prompt_or_terminal(
     MaVoModem *modem,
+    IOUSBInterfaceInterface550 **interface,
+    uint8_t pipe_in,
     int timeout_ms,
     char *output,
     size_t output_capacity,
@@ -836,9 +950,9 @@ static int read_until_prompt_or_terminal(
             : (UInt32)MAVO_IO_TIMEOUT_SLICE_MS;
         size_t available = output_capacity - *used - 1;
         UInt32 received = available > UINT32_MAX ? UINT32_MAX : (UInt32)available;
-        IOReturn result = (*modem->interface)->ReadPipeTO(
-            modem->interface,
-            modem->pipe_in,
+        IOReturn result = (*interface)->ReadPipeTO(
+            interface,
+            pipe_in,
             output + *used,
             &received,
             slice_ms,
@@ -928,15 +1042,24 @@ int mavo_modem_send_sms_pdu(
         set_error(modem, "unable to format AT+CMGS command");
         return (int)kIOReturnBadArgument;
     }
-    IOReturn result = (*modem->interface)->WritePipeTO(
-        modem->interface,
-        modem->pipe_out,
+    uint8_t pipe_in = 0;
+    uint8_t pipe_out = 0;
+    IOUSBInterfaceInterface550 **interface = acquire_modem_interface(modem, &pipe_in, &pipe_out);
+    if (interface == NULL || pipe_in == 0 || pipe_out == 0) {
+        release_usb_interface(interface);
+        return MAVO_MODEM_NOT_OPEN;
+    }
+
+    IOReturn result = (*interface)->WritePipeTO(
+        interface,
+        pipe_out,
         command,
         (UInt32)command_length,
         1000,
         1000
     );
     if (result != kIOReturnSuccess) {
+        release_usb_interface(interface);
         set_io_error(modem, "send AT+CMGS command", result);
         mavo_modem_close(modem);
         return (int)result;
@@ -945,31 +1068,36 @@ int mavo_modem_send_sms_pdu(
     size_t used = 0;
     int prompt_result = read_until_prompt_or_terminal(
         modem,
+        interface,
+        pipe_in,
         timeout_ms < 10000 ? timeout_ms : 10000,
         output,
         output_capacity,
         &used
     );
     if (prompt_result != MAVO_MODEM_OK) {
+        release_usb_interface(interface);
         return prompt_result;
     }
     if (!buffer_contains_prompt(output)) {
         /* ERROR/+CMS ERROR is a completed command, and no payload was sent. */
+        release_usb_interface(interface);
         set_error(modem, NULL);
         return MAVO_MODEM_OK;
     }
 
     char *wire_pdu = malloc(pdu_length + 1);
     if (wire_pdu == NULL) {
+        release_usb_interface(interface);
         set_error(modem, "unable to allocate SMS PDU buffer");
         mavo_modem_close(modem);
         return (int)kIOReturnNoMemory;
     }
     memcpy(wire_pdu, pdu, pdu_length);
     wire_pdu[pdu_length] = 0x1A;
-    result = (*modem->interface)->WritePipeTO(
-        modem->interface,
-        modem->pipe_out,
+    result = (*interface)->WritePipeTO(
+        interface,
+        pipe_out,
         wire_pdu,
         (UInt32)(pdu_length + 1),
         5000,
@@ -977,6 +1105,7 @@ int mavo_modem_send_sms_pdu(
     );
     free(wire_pdu);
     if (result != kIOReturnSuccess) {
+        release_usb_interface(interface);
         set_io_error(modem, "send SMS PDU payload (delivery state is unknown)", result);
         mavo_modem_close(modem);
         return (int)result;
@@ -994,9 +1123,9 @@ int mavo_modem_send_sms_pdu(
             : (UInt32)MAVO_IO_TIMEOUT_SLICE_MS;
         size_t available = output_capacity - used - 1;
         UInt32 received = available > UINT32_MAX ? UINT32_MAX : (UInt32)available;
-        result = (*modem->interface)->ReadPipeTO(
-            modem->interface,
-            modem->pipe_in,
+        result = (*interface)->ReadPipeTO(
+            interface,
+            pipe_in,
             output + used,
             &received,
             slice_ms,
@@ -1005,6 +1134,7 @@ int mavo_modem_send_sms_pdu(
         if (result == kIOReturnSuccess) {
             if ((size_t)received > available) {
                 output[used] = '\0';
+                release_usb_interface(interface);
                 set_error(modem, "SMS submission response length is invalid; delivery state is unknown");
                 mavo_modem_close(modem);
                 return (int)kIOReturnOverrun;
@@ -1019,6 +1149,7 @@ int mavo_modem_send_sms_pdu(
             used += received;
             output[used] = '\0';
             if (response_is_complete(output, 0)) {
+                release_usb_interface(interface);
                 set_error(modem, NULL);
                 return MAVO_MODEM_OK;
             }
@@ -1027,10 +1158,13 @@ int mavo_modem_send_sms_pdu(
         if (is_timeout(result)) {
             continue;
         }
+        release_usb_interface(interface);
         set_io_error(modem, "read SMS submission response (delivery state is unknown)", result);
         mavo_modem_close(modem);
         return (int)result;
     }
+
+    release_usb_interface(interface);
 
     output[used] = '\0';
     if (used + 1 >= output_capacity) {
@@ -1073,6 +1207,7 @@ static int read_modem_pipe(
         return MAVO_MODEM_OK;
     }
     IOUSBInterfaceInterface550 **interface = modem->interface;
+    (*interface)->AddRef(interface);
     UInt8 pipe_in = modem->pipe_in;
     modem->interruptible_read_active = 1;
     pthread_mutex_unlock(&modem->interface_lock);
@@ -1087,6 +1222,7 @@ static int read_modem_pipe(
         (UInt32)timeout_ms,
         (UInt32)timeout_ms
     );
+    release_usb_interface(interface);
     pthread_mutex_lock(&modem->interface_lock);
     modem->interruptible_read_active = 0;
     int was_cancelled = modem->interruptible_read_cancelled;
@@ -1158,23 +1294,35 @@ const char *mavo_modem_last_error(const MaVoModem *modem) {
 }
 
 MaVoVoice *mavo_voice_create(void) {
-    return calloc(1, sizeof(MaVoVoice));
+    MaVoVoice *voice = calloc(1, sizeof(MaVoVoice));
+    if (voice == NULL) {
+        return NULL;
+    }
+    if (pthread_mutex_init(&voice->interface_lock, NULL) != 0) {
+        free(voice);
+        return NULL;
+    }
+    return voice;
 }
 
 void mavo_voice_close(MaVoVoice *voice) {
     if (voice == NULL) {
         return;
     }
-    if (voice->interface != NULL) {
-        (*voice->interface)->USBInterfaceClose(voice->interface);
-        (*voice->interface)->Release(voice->interface);
-    }
+    pthread_mutex_lock(&voice->interface_lock);
+    IOUSBInterfaceInterface550 **interface = voice->interface;
     voice->interface = NULL;
     voice->interface_number = 0;
     voice->pipe_in = 0;
     voice->pipe_out = 0;
     voice->endpoint_in = 0;
     voice->endpoint_out = 0;
+    pthread_mutex_unlock(&voice->interface_lock);
+
+    if (interface != NULL) {
+        (*interface)->USBInterfaceClose(interface);
+        (*interface)->Release(interface);
+    }
 }
 
 void mavo_voice_destroy(MaVoVoice *voice) {
@@ -1182,6 +1330,7 @@ void mavo_voice_destroy(MaVoVoice *voice) {
         return;
     }
     mavo_voice_close(voice);
+    pthread_mutex_destroy(&voice->interface_lock);
     free(voice);
 }
 
@@ -1194,7 +1343,7 @@ static int open_voice_at_location(
     if (voice == NULL) {
         return MAVO_MODEM_NOT_OPEN;
     }
-    if (voice->interface != NULL) {
+    if (mavo_voice_is_open(voice)) {
         return MAVO_MODEM_OK;
     }
 
@@ -1267,8 +1416,16 @@ static int open_voice_at_location(
         return (int)result;
     }
 
+    pthread_mutex_lock(&voice->interface_lock);
+    if (voice->interface != NULL) {
+        pthread_mutex_unlock(&voice->interface_lock);
+        (*interface)->USBInterfaceClose(interface);
+        (*interface)->Release(interface);
+        return MAVO_MODEM_OK;
+    }
     voice->interface = interface;
     voice->interface_number = interface_number;
+    pthread_mutex_unlock(&voice->interface_lock);
     int pipe_result = discover_voice_bulk_pipes(voice);
     if (pipe_result != MAVO_MODEM_OK) {
         mavo_voice_close(voice);
@@ -1396,7 +1553,14 @@ int mavo_usb_interface_owner_process(
 }
 
 int mavo_voice_is_open(const MaVoVoice *voice) {
-    return voice != NULL && voice->interface != NULL;
+    if (voice == NULL) {
+        return 0;
+    }
+    pthread_mutex_t *lock = (pthread_mutex_t *)&voice->interface_lock;
+    pthread_mutex_lock(lock);
+    int is_open = voice->interface != NULL;
+    pthread_mutex_unlock(lock);
+    return is_open;
 }
 
 uint8_t mavo_voice_input_endpoint(const MaVoVoice *voice) {
@@ -1408,22 +1572,28 @@ uint8_t mavo_voice_output_endpoint(const MaVoVoice *voice) {
 }
 
 int mavo_voice_clear_stalls(MaVoVoice *voice) {
-    if (!mavo_voice_is_open(voice)) {
+    uint8_t pipe_in = 0;
+    uint8_t pipe_out = 0;
+    IOUSBInterfaceInterface550 **interface = acquire_voice_interface(voice, &pipe_in, &pipe_out);
+    if (interface == NULL || pipe_in == 0 || pipe_out == 0) {
+        release_usb_interface(interface);
         return MAVO_MODEM_NOT_OPEN;
     }
 
-    IOReturn result = (*voice->interface)->ClearPipeStallBothEnds(
-        voice->interface,
-        voice->pipe_out
+    IOReturn result = (*interface)->ClearPipeStallBothEnds(
+        interface,
+        pipe_out
     );
     if (result != kIOReturnSuccess) {
+        release_usb_interface(interface);
         set_voice_io_error(voice, "clear USB output endpoint stall", result);
         return (int)result;
     }
-    result = (*voice->interface)->ClearPipeStallBothEnds(
-        voice->interface,
-        voice->pipe_in
+    result = (*interface)->ClearPipeStallBothEnds(
+        interface,
+        pipe_in
     );
+    release_usb_interface(interface);
     if (result != kIOReturnSuccess) {
         set_voice_io_error(voice, "clear USB input endpoint stall", result);
         return (int)result;
@@ -1438,7 +1608,7 @@ int mavo_voice_read(
     uint8_t *output,
     size_t output_capacity
 ) {
-    if (!mavo_voice_is_open(voice)) {
+    if (voice == NULL) {
         return MAVO_MODEM_NOT_OPEN;
     }
     if (output == NULL || output_capacity == 0) {
@@ -1449,17 +1619,25 @@ int mavo_voice_read(
         return (int)kIOReturnBadArgument;
     }
 
+    uint8_t pipe_in = 0;
+    IOUSBInterfaceInterface550 **interface = acquire_voice_interface(voice, &pipe_in, NULL);
+    if (interface == NULL || pipe_in == 0) {
+        release_usb_interface(interface);
+        return MAVO_MODEM_NOT_OPEN;
+    }
+
     UInt32 received = output_capacity > UINT32_MAX
         ? UINT32_MAX
         : (UInt32)output_capacity;
-    IOReturn result = (*voice->interface)->ReadPipeTO(
-        voice->interface,
-        voice->pipe_in,
+    IOReturn result = (*interface)->ReadPipeTO(
+        interface,
+        pipe_in,
         output,
         &received,
         (UInt32)timeout_ms,
         (UInt32)timeout_ms
     );
+    release_usb_interface(interface);
     if (is_timeout(result)) {
         return MAVO_MODEM_OK;
     }
@@ -1478,7 +1656,7 @@ int mavo_voice_write(
     const uint8_t *bytes,
     size_t length
 ) {
-    if (!mavo_voice_is_open(voice)) {
+    if (voice == NULL) {
         return MAVO_MODEM_NOT_OPEN;
     }
     if (bytes == NULL || length == 0 || length > UINT32_MAX) {
@@ -1489,14 +1667,22 @@ int mavo_voice_write(
         return (int)kIOReturnBadArgument;
     }
 
-    IOReturn result = (*voice->interface)->WritePipeTO(
-        voice->interface,
-        voice->pipe_out,
+    uint8_t pipe_out = 0;
+    IOUSBInterfaceInterface550 **interface = acquire_voice_interface(voice, NULL, &pipe_out);
+    if (interface == NULL || pipe_out == 0) {
+        release_usb_interface(interface);
+        return MAVO_MODEM_NOT_OPEN;
+    }
+
+    IOReturn result = (*interface)->WritePipeTO(
+        interface,
+        pipe_out,
         (void *)bytes,
         (UInt32)length,
         (UInt32)timeout_ms,
         (UInt32)timeout_ms
     );
+    release_usb_interface(interface);
     if (result != kIOReturnSuccess) {
         set_voice_io_error(voice, "write voice PCM", result);
         mavo_voice_close(voice);

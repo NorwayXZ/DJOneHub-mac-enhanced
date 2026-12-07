@@ -7,7 +7,17 @@ import Foundation
 /// The modem side can be QPCMV option 0 or MaVo's QDC507 PCM helper.
 /// USB waits and sample-rate conversion never run on the CoreAudio render thread.
 final class VoiceAudioService {
-    var onError: ((String) -> Void)?
+    private let callbackLock = NSLock()
+    private var _onError: ((String) -> Void)?
+    private var _onRemoteAudio: ((Data) -> Void)?
+    private var _onLocalAudio: ((Data) -> Void)?
+    private var _onLocalAudio24k: ((Data) -> Void)?
+    private var _onAssistantBacklogDropped: (() -> Void)?
+
+    var onError: ((String) -> Void)? {
+        get { callbackLock.withLock { _onError } }
+        set { callbackLock.withLock { _onError = newValue } }
+    }
 
     /// Who the call audio goes to while an AI assistant is on the line.
     enum AIRouting: Equatable {
@@ -20,11 +30,20 @@ final class VoiceAudioService {
     }
 
     /// Caller audio, 8 kHz PCM16 mono, delivered off the main thread.
-    var onRemoteAudio: ((Data) -> Void)?
+    var onRemoteAudio: ((Data) -> Void)? {
+        get { callbackLock.withLock { _onRemoteAudio } }
+        set { callbackLock.withLock { _onRemoteAudio = newValue } }
+    }
     /// Microphone audio, 8 kHz PCM16 mono, delivered only while AI routing is on.
-    var onLocalAudio: ((Data) -> Void)?
+    var onLocalAudio: ((Data) -> Void)? {
+        get { callbackLock.withLock { _onLocalAudio } }
+        set { callbackLock.withLock { _onLocalAudio = newValue } }
+    }
     /// Wideband microphone audio, 24 kHz PCM16 mono, bypassing the 8 kHz telephone squeeze.
-    var onLocalAudio24k: ((Data) -> Void)?
+    var onLocalAudio24k: ((Data) -> Void)? {
+        get { callbackLock.withLock { _onLocalAudio24k } }
+        set { callbackLock.withLock { _onLocalAudio24k = newValue } }
+    }
 
     private struct DeferredUACCleanup {
         let pointer: OpaquePointer
@@ -69,13 +88,22 @@ final class VoiceAudioService {
     }
     private var assistantGeneration = 0
     /// Called (on the playback queue) when a long backlog of translation was skipped.
-    var onAssistantBacklogDropped: (() -> Void)?
+    var onAssistantBacklogDropped: (() -> Void)? {
+        get { callbackLock.withLock { _onAssistantBacklogDropped } }
+        set { callbackLock.withLock { _onAssistantBacklogDropped = newValue } }
+    }
     private var running = false
     private var mediaEnabled = false
     private var pcmFlowReady = true
     private var muted = false
     private var uacCleanupPending = false
     private var sessionGeneration: UInt64 = 0
+    private var enginePrewarmed = false
+    private var enginePrewarming = false
+    private var prewarmCancelled = false
+    private var engineVoiceProcessingEnabled = false
+    private var engineConfigObserver: NSObjectProtocol?
+    private var engineRebuildGeneration: UInt64 = 0
     private var uploadBytes = Data()
     private var captureSamples: [Float] = []
     private var capturePosition = 0.0
@@ -114,6 +142,59 @@ final class VoiceAudioService {
     private let uacCallbackStallNanoseconds: UInt64 = 3_000_000_000
     private let maximumScheduledPlaybackFrames = 3_200
 
+    deinit {
+        if let observer = engineConfigObserver {
+            NotificationCenter.default.removeObserver(observer)
+            engineConfigObserver = nil
+        }
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            player?.stop()
+            assistantPlayer?.stop()
+            engine.stop()
+        }
+    }
+
+    /// Pre-starts AVAudioEngine (cold VoiceProcessingIO setup takes ~1.45 s)
+    /// while a call is dialing/ringing so pickup doesn't stall on engine startup.
+    /// No-op unless microphone permission is already granted and no engine is running.
+    func prewarmEngine() {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        let shouldStart: Bool = stateLock.withLock {
+            if running || enginePrewarmed || enginePrewarming { return false }
+            prewarmCancelled = false
+            enginePrewarming = true
+            return true
+        }
+        guard shouldStart else { return }
+        let startedAt = Date()
+        playbackQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.stateLock.withLock { self.enginePrewarming = false } }
+            let cancelled = self.stateLock.withLock { self.prewarmCancelled && !self.running }
+            if cancelled || self.engine != nil { return }
+            do {
+                let vp = try self.buildAndStartEngineLocked()
+                let shouldAbort = self.stateLock.withLock { () -> Bool in
+                    if self.prewarmCancelled && !self.running {
+                        return true
+                    }
+                    self.enginePrewarmed = true
+                    self.engineVoiceProcessingEnabled = vp
+                    return false
+                }
+                if shouldAbort {
+                    self.teardownEngineLocked()
+                } else {
+                    let ms = Int(Date().timeIntervalSince(startedAt) * 1000)
+                    AICallLog.write("timing: AVAudioEngine prewarmed in \(ms)ms (vp=\(vp))")
+                }
+            } catch {
+                AICallLog.write("timing: AVAudioEngine prewarm failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     func requestMicrophoneAccess(completion: @escaping (Bool) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
@@ -140,6 +221,7 @@ final class VoiceAudioService {
         let session: UInt64? = stateLock.withLock {
             if running { return nil }
             sessionGeneration &+= 1
+            prewarmCancelled = false
             return sessionGeneration
         }
         guard let session else {
@@ -301,6 +383,7 @@ final class VoiceAudioService {
         let session: UInt64? = stateLock.withLock {
             if running { return nil }
             sessionGeneration &+= 1
+            prewarmCancelled = false
             return sessionGeneration
         }
         guard let session else {
@@ -432,21 +515,44 @@ final class VoiceAudioService {
     }
 
     func stop(completion: (() -> Void)? = nil) {
-        stateLock.withLock {
+        let shouldTeardownPrewarm = stateLock.withLock { () -> Bool in
             sessionGeneration &+= 1
+            let hadPrewarm = enginePrewarmed || enginePrewarming
             running = false
             mediaEnabled = false
             muted = false
             activeUAC = nil
+            prewarmCancelled = true
+            enginePrewarmed = false
+            return hadPrewarm
         }
         clearUploadBytes()
+        if shouldTeardownPrewarm {
+            playbackQueue.async { [weak self] in
+                guard let self else { return }
+                let stillIdle = self.stateLock.withLock { !self.running && !self.enginePrewarmed }
+                if stillIdle {
+                    self.teardownEngineLocked()
+                }
+            }
+        }
         guard let completion else { return }
         ioQueue.async(execute: completion)
     }
 
     func setMediaEnabled(_ enabled: Bool) {
-        stateLock.withLock { mediaEnabled = enabled }
-        if !enabled { clearUploadBytes() }
+        let uac: OpaquePointer? = stateLock.withLock {
+            mediaEnabled = enabled
+            return activeUAC
+        }
+        if !enabled {
+            clearUploadBytes()
+        } else if let uac {
+            // Flush any stale pre-pickup uplink/downlink PCM synchronously BEFORE
+            // callers enqueue pickup greeting speech into assistantUplink.
+            clearUploadBytes()
+            mavo_uac_probe_flush_pcm(uac)
+        }
     }
 
     func setPCMFlowReady(_ ready: Bool) {
@@ -519,7 +625,7 @@ final class VoiceAudioService {
     /// Plays 24 kHz PCM16 mono AI speech on the Mac speaker.
     func playAssistant(_ pcm: Data, sampleRate: Double = 24_000) {
         playbackQueue.async { [weak self] in
-            guard let self, let node = self.assistantPlayer else { return }
+            guard let self, let engine = self.engine, engine.isRunning, let node = self.assistantPlayer else { return }
             let frames = pcm.count / 2
             guard frames > 0,
                   let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
@@ -542,7 +648,7 @@ final class VoiceAudioService {
             let generation = self.assistantGeneration
             self.assistantQueuedFrames += frames
             if audible { self.assistantAudibleFrames += frames }
-            node.scheduleBuffer(buffer) { [weak self] in
+            node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 self?.playbackQueue.async {
                     guard let self, self.assistantGeneration == generation else { return }
                     self.assistantQueuedFrames = max(0, self.assistantQueuedFrames - frames)
@@ -637,84 +743,200 @@ final class VoiceAudioService {
 
     private func startAudioEngine(session: UInt64) throws -> Bool {
         try playbackQueue.sync {
-            scheduledPlaybackFrames = 0
-            let engine = AVAudioEngine()
-            let player = AVAudioPlayerNode()
-            let playbackFormat = AVAudioFormat(
-                standardFormatWithSampleRate: modemSampleRate,
-                channels: 1
-            )!
-            engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
-            let assistant = AVAudioPlayerNode()
-            let timePitch = AVAudioUnitTimePitch()
-            engine.attach(assistant)
-            engine.attach(timePitch)
-            let aiFormat = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
-            engine.connect(assistant, to: timePitch, format: aiFormat)
-            engine.connect(timePitch, to: engine.mainMixerNode, format: aiFormat)
-
-            let input = engine.inputNode
-            let voiceProcessingEnabled: Bool
-            do {
-                try input.setVoiceProcessingEnabled(true)
-                input.isVoiceProcessingBypassed = false
-                input.isVoiceProcessingAGCEnabled = true
-                voiceProcessingEnabled = input.isVoiceProcessingEnabled
-            } catch {
-                // Some split Bluetooth/USB device combinations cannot enter
-                // VoiceProcessingIO. Keep calls usable and rely on the local
-                // telephone-band conditioner instead.
-                voiceProcessingEnabled = false
+            // Adopt a healthy prewarmed AVAudioEngine if one is already running
+            // (saves ~1.45 s of VoiceProcessingIO cold startup on call pickup).
+            if let existing = self.engine, existing.isRunning,
+               self.player != nil, self.assistantPlayer != nil {
+                let vp = stateLock.withLock { () -> Bool in
+                    self.enginePrewarmed = false
+                    return self.engineVoiceProcessingEnabled
+                }
+                self.scheduledPlaybackFrames = 0
+                self.assistantGeneration &+= 1
+                self.assistantQueuedFrames = 0
+                self.assistantAudibleFrames = 0
+                self.assistantTimePitch?.rate = 1
+                let monitorVol = stateLock.withLock { aiRouting == .translate ? callerMonitorVolume : Float(1) }
+                self.player?.volume = monitorVol
+                if self.player?.isPlaying != true { self.player?.play() }
+                if self.assistantPlayer?.isPlaying != true { self.assistantPlayer?.play() }
+                return vp
             }
-            let inputFormat = input.outputFormat(forBus: 0)
-            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-                throw VoiceAudioError.microphoneUnavailable
+            teardownEngineLocked()
+            let vp = try buildAndStartEngineLocked()
+            stateLock.withLock {
+                self.enginePrewarmed = false
+                self.engineVoiceProcessingEnabled = vp
             }
-            // 20 ms capture periods reduce conversational latency compared
-            // with the previous 50 ms microphone batches.
-            let tapFrames = AVAudioFrameCount(max(256, Int(inputFormat.sampleRate / 50)))
-            input.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { [weak self] buffer, _ in
-                self?.copyMicrophoneSamples(buffer, session: session)
-            }
-
-            engine.prepare()
-            try engine.start()
-            player.play()
-            assistant.play()
-            let monitorVol = stateLock.withLock { aiRouting == .translate ? callerMonitorVolume : Float(1) }
-            player.volume = monitorVol
-            self.engine = engine
-            self.player = player
-            self.assistantPlayer = assistant
-            self.assistantTimePitch = timePitch
-            self.assistantQueuedFrames = 0
-            self.assistantAudibleFrames = 0
-            return voiceProcessingEnabled
+            return vp
         }
+    }
+
+    /// Runs ONLY on `playbackQueue`.
+    private func buildAndStartEngineLocked() throws -> Bool {
+        scheduledPlaybackFrames = 0
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let playbackFormat = AVAudioFormat(
+            standardFormatWithSampleRate: modemSampleRate,
+            channels: 1
+        )!
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
+        let assistant = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        engine.attach(assistant)
+        engine.attach(timePitch)
+        let aiFormat = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
+        engine.connect(assistant, to: timePitch, format: aiFormat)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: aiFormat)
+
+        let input = engine.inputNode
+        let voiceProcessingEnabled: Bool
+        do {
+            try input.setVoiceProcessingEnabled(true)
+            input.isVoiceProcessingBypassed = false
+            input.isVoiceProcessingAGCEnabled = true
+            voiceProcessingEnabled = input.isVoiceProcessingEnabled
+        } catch {
+            // Some split Bluetooth/USB device combinations cannot enter
+            // VoiceProcessingIO. Keep calls usable and rely on the local
+            // telephone-band conditioner instead.
+            voiceProcessingEnabled = false
+        }
+        let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw VoiceAudioError.microphoneUnavailable
+        }
+        // 20 ms capture periods reduce conversational latency compared
+        // with the previous 50 ms microphone batches.
+        let tapFrames = AVAudioFrameCount(max(256, Int(inputFormat.sampleRate / 50)))
+        input.installTap(onBus: 0, bufferSize: tapFrames, format: inputFormat) { [weak self] buffer, _ in
+            self?.copyMicrophoneSamples(buffer)
+        }
+
+        engine.prepare()
+        try engine.start()
+        player.play()
+        assistant.play()
+        let monitorVol = stateLock.withLock { aiRouting == .translate ? callerMonitorVolume : Float(1) }
+        player.volume = monitorVol
+        self.engine = engine
+        self.player = player
+        self.assistantPlayer = assistant
+        self.assistantTimePitch = timePitch
+        self.assistantGeneration &+= 1
+        self.assistantQueuedFrames = 0
+        self.assistantAudibleFrames = 0
+        self.engineRebuildGeneration &+= 1
+        let rebuildGen = self.engineRebuildGeneration
+        if let existingObserver = self.engineConfigObserver {
+            NotificationCenter.default.removeObserver(existingObserver)
+        }
+        self.engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self, weak engine] _ in
+            guard let self, let changedEngine = engine else { return }
+            self.playbackQueue.async { [weak self] in
+                self?.handleAudioEngineConfigurationChange(
+                    expectedEngine: changedEngine,
+                    rebuildGeneration: rebuildGen,
+                    attempt: 0
+                )
+            }
+        }
+        return voiceProcessingEnabled
+    }
+
+    /// Runs ONLY on `playbackQueue`. Rebuilds AVAudioEngine cleanly after a
+    /// macOS audio route change (e.g. AirPods plug/unplug or default output switch).
+    private func handleAudioEngineConfigurationChange(
+        expectedEngine: AVAudioEngine?,
+        rebuildGeneration: UInt64,
+        attempt: Int
+    ) {
+        if let expectedEngine, self.engine !== expectedEngine { return }
+        if expectedEngine == nil, self.engineRebuildGeneration != rebuildGeneration { return }
+        let (isLive, currentSession) = stateLock.withLock {
+            (running || enginePrewarmed, sessionGeneration)
+        }
+        guard isLive else {
+            teardownEngineLocked()
+            return
+        }
+        AICallLog.write("audio: AVAudioEngineConfigurationChange rebuild attempt=\(attempt + 1)")
+        teardownEngineLocked()
+        let newRebuildGen = self.engineRebuildGeneration &+ 1
+        self.engineRebuildGeneration = newRebuildGen
+        captureQueue.async { [weak self] in
+            self?.captureSamples.removeAll(keepingCapacity: true)
+            self?.capturePosition = 0
+            self?.captureSampleRate = 0
+            self?.captureConditioner.reset()
+            self?.captureSamples24k.removeAll(keepingCapacity: true)
+            self?.capturePosition24k = 0
+            self?.captureSampleRate24k = 0
+            self?.captureHighPass24k.reset()
+        }
+        do {
+            let vp = try buildAndStartEngineLocked()
+            stateLock.withLock { self.engineVoiceProcessingEnabled = vp }
+            AICallLog.write("audio: AVAudioEngine rebuilt cleanly after route change (vp=\(vp))")
+        } catch {
+            AICallLog.write("audio: AVAudioEngine rebuild failed (attempt \(attempt + 1)): \(error.localizedDescription)")
+            if attempt < 3 {
+                let delay = Double(attempt + 1) * 0.35
+                playbackQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.handleAudioEngineConfigurationChange(
+                        expectedEngine: nil,
+                        rebuildGeneration: newRebuildGen,
+                        attempt: attempt + 1
+                    )
+                }
+            } else if stateLock.withLock({ self.running && self.sessionGeneration == currentSession }) {
+                reportUACError("音频设备切换后重建失败：\(error.localizedDescription)", session: currentSession)
+            }
+        }
+    }
+
+    /// Runs ONLY on `playbackQueue`.
+    private func teardownEngineLocked() {
+        if let observer = engineConfigObserver {
+            NotificationCenter.default.removeObserver(observer)
+            engineConfigObserver = nil
+        }
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            player?.stop()
+            assistantPlayer?.stop()
+            engine.stop()
+        }
+        self.player = nil
+        self.assistantPlayer = nil
+        self.assistantTimePitch = nil
+        self.assistantGeneration &+= 1
+        self.assistantQueuedFrames = 0
+        self.assistantAudibleFrames = 0
+        self.engine = nil
+        self.scheduledPlaybackFrames = 0
     }
 
     private func stopAudioEngine() {
+        stateLock.withLock { enginePrewarmed = false }
         playbackQueue.sync {
-            if let engine {
-                engine.inputNode.removeTap(onBus: 0)
-                player?.stop()
-                assistantPlayer?.stop()
-                engine.stop()
-            }
-            self.player = nil
-            self.assistantPlayer = nil
-            self.assistantTimePitch = nil
-            self.assistantGeneration &+= 1
-            self.assistantQueuedFrames = 0
-            self.assistantAudibleFrames = 0
-            self.engine = nil
-            scheduledPlaybackFrames = 0
+            engineRebuildGeneration &+= 1
+            teardownEngineLocked()
         }
     }
 
-    private func copyMicrophoneSamples(_ buffer: AVAudioPCMBuffer, session: UInt64) {
-        guard isCurrentSession(session) else { return }
+    private func copyMicrophoneSamples(_ buffer: AVAudioPCMBuffer) {
+        let session: UInt64? = stateLock.withLock {
+            guard running, mediaEnabled else { return nil }
+            return sessionGeneration
+        }
+        guard let session else { return }
         guard let channels = buffer.floatChannelData else { return }
         let frameCount = Int(buffer.frameLength)
         let channelCount = Int(buffer.format.channelCount)
@@ -738,9 +960,11 @@ final class VoiceAudioService {
             (sessionGeneration == session, running, mediaEnabled, muted, aiRouting, directMicPassthrough)
         }
         guard state.0, state.1, state.2 else { return }
+        let widebandCallback = onLocalAudio24k
+        let narrowbandCallback = onLocalAudio
 
         // Wideband 24 kHz path for AI translation (skips 8 kHz phone compression).
-        if state.4 == .translate, !state.5, let widebandCallback = onLocalAudio24k {
+        if state.4 == .translate, !state.5, let widebandCallback {
             if captureSampleRate24k != sampleRate {
                 captureSamples24k.removeAll(keepingCapacity: true)
                 capturePosition24k = 0
@@ -766,7 +990,7 @@ final class VoiceAudioService {
                 capturePosition24k -= Double(consumed24)
             }
             if !pcm24.isEmpty { widebandCallback(pcm24) }
-            if onLocalAudio == nil { return }
+            if narrowbandCallback == nil { return }
         }
 
         if captureSampleRate != sampleRate {
@@ -806,7 +1030,7 @@ final class VoiceAudioService {
             if state.5 {
                 appendUploadBytes(pcm)
             } else if !state.3 {
-                onLocalAudio?(pcm)
+                narrowbandCallback?(pcm)
             }
         case .agent: break
         }
@@ -842,8 +1066,10 @@ final class VoiceAudioService {
                 continue
             }
             if !mediaWasEnabled {
+                // Only stale pre-enable frames (< current write cursor) are
+                // flushed by uplink_flush_upto; freshly queued greeting PCM
+                // written on this tick is preserved intact.
                 mavo_uac_probe_flush_pcm(uac)
-                clearUploadBytes()
                 lastInputCallbacks = mavo_uac_probe_input_callbacks(uac)
                 lastOutputCallbacks = mavo_uac_probe_output_callbacks(uac)
                 inputProgressAt = now
@@ -884,6 +1110,8 @@ final class VoiceAudioService {
                 }
                 schedulePlayback(pcm, session: session)
                 recorder.enqueue(far: pcm, near: uplinkPCM)
+            } else if !uplinkPCM.isEmpty {
+                recorder.enqueue(far: Data(), near: uplinkPCM)
             }
 
             if mavo_uac_probe_is_running(uac) == 0 {
@@ -1000,6 +1228,7 @@ final class VoiceAudioService {
         playbackQueue.async { [weak self] in
             guard let self,
                   self.isActiveSession(session),
+                  let engine = self.engine, engine.isRunning,
                   let player = self.player else { return }
             let format = AVAudioFormat(
                 standardFormatWithSampleRate: self.modemSampleRate,
@@ -1199,7 +1428,12 @@ final class VoiceAudioService {
     private func scheduleDeferredUACCleanup() {
         guard !uacCleanupRetryScheduled, !deferredUACCleanup.isEmpty else { return }
         uacCleanupRetryScheduled = true
-        ioQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+        let hasDeadDevice = deferredUACCleanup.contains {
+            mavo_uac_probe_original_usb_present($0.pointer) == 0 ||
+                mavo_uac_probe_original_devices_alive($0.pointer) == 0
+        }
+        let delay: Double = hasDeadDevice ? 0.35 : 1.0
+        ioQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.uacCleanupRetryScheduled = false
             self.reapDeferredUACCleanupNow()
@@ -1212,7 +1446,8 @@ final class VoiceAudioService {
         for var entry in deferredUACCleanup {
             let uac = entry.pointer
             let originalUSBPresence = mavo_uac_probe_original_usb_present(uac)
-            if originalUSBPresence > 0 {
+            let originalDevicesAlive = mavo_uac_probe_original_devices_alive(uac) != 0
+            if originalDevicesAlive && originalUSBPresence != 0 {
                 entry.removedQuietPasses = 0
                 if mavo_uac_probe_try_destroy(uac) == MAVO_UAC_OK {
                     continue
@@ -1221,12 +1456,14 @@ final class VoiceAudioService {
                 remaining.append(entry)
                 continue
             }
-            if originalUSBPresence < 0 {
-                entry.removedQuietPasses = 0
-                remaining.append(entry)
+
+            // Either the parent USB device was unplugged (originalUSBPresence == 0)
+            // OR the original CoreAudio AudioObjectIDs are dead (originalDevicesAlive == false).
+            // Give try_destroy one more chance, then retire cleanly as a tombstone once
+            // callbacks_in_flight == 0 and callback_sequence stays quiet, avoiding permanent lockout.
+            if mavo_uac_probe_try_destroy(uac) == MAVO_UAC_OK {
                 continue
             }
-
             let sequence = mavo_uac_probe_callback_sequence(uac)
             let callbacksInFlight = mavo_uac_probe_callbacks_in_flight(uac)
             if callbacksInFlight == 0, sequence == entry.lastCallbackSequence {
@@ -1236,6 +1473,7 @@ final class VoiceAudioService {
             }
             entry.lastCallbackSequence = sequence
             if entry.removedQuietPasses >= 3 {
+                AICallLog.write("uac: retiring dead probe tombstone (usbPresent=\(originalUSBPresence) devicesAlive=\(originalDevicesAlive))")
                 retiredUACTombstones.append(uac)
             } else {
                 remaining.append(entry)

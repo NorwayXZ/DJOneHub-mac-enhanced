@@ -9,8 +9,163 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+type callVoiceRuntimeState struct {
+	generation        uint64
+	routeStartBusy    bool
+	cachedUSBDevice   *usbDeviceStatus
+	cachedUSBAt       time.Time
+	teardownMu        sync.Mutex
+	hasTeardownGen    bool
+	pendingTeardownID uint64
+}
+
+var (
+	callVoiceStateMu       sync.Mutex
+	callVoiceStates        = map[*app]*callVoiceRuntimeState{}
+	callVoiceTeardownDelay = 1500 * time.Millisecond
+	// Optional test hooks (nil in production).
+	testStopModuleVoiceRouteHook   func(a *app)
+	testEnsureModuleVoiceRouteHook func(a *app) error
+)
+
+func getCallVoiceState(a *app) *callVoiceRuntimeState {
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	st := callVoiceStates[a]
+	if st == nil {
+		st = &callVoiceRuntimeState{}
+		callVoiceStates[a] = st
+	}
+	return st
+}
+
+func (a *app) bumpCallGeneration() uint64 {
+	st := getCallVoiceState(a)
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	st.generation++
+	return st.generation
+}
+
+func (a *app) currentCallGeneration() uint64 {
+	st := getCallVoiceState(a)
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	return st.generation
+}
+
+// shouldStopVoiceRouteForGeneration returns true only if no call is currently
+// active AND no newer call has started since `gen`.
+func (a *app) shouldStopVoiceRouteForGeneration(gen uint64) bool {
+	a.callMu.RLock()
+	active := a.activeCall != nil
+	a.callMu.RUnlock()
+	if active {
+		return false
+	}
+	return a.currentCallGeneration() == gen
+}
+
+func getCallVoiceTeardownDelay() time.Duration {
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	return callVoiceTeardownDelay
+}
+
+func getTestStopModuleVoiceRouteHook() func(a *app) {
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	return testStopModuleVoiceRouteHook
+}
+
+func getTestEnsureModuleVoiceRouteHook() func(a *app) error {
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	return testEnsureModuleVoiceRouteHook
+}
+
+func (a *app) pendingTeardownGeneration() (uint64, bool) {
+	st := getCallVoiceState(a)
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	return st.pendingTeardownID, st.hasTeardownGen
+}
+
+// stopModuleVoiceRouteForGeneration tears down the module voice route only if
+// no new call became active and no newer call generation has started since `gen`.
+func (a *app) stopModuleVoiceRouteForGeneration(gen uint64) {
+	if !a.shouldStopVoiceRouteForGeneration(gen) {
+		return
+	}
+	st := getCallVoiceState(a)
+	st.teardownMu.Lock()
+	defer st.teardownMu.Unlock()
+
+	if !a.shouldStopVoiceRouteForGeneration(gen) {
+		return
+	}
+	if hook := getTestStopModuleVoiceRouteHook(); hook != nil {
+		a.moduleVoiceOpMu.Lock()
+		defer a.moduleVoiceOpMu.Unlock()
+		if !a.shouldStopVoiceRouteForGeneration(gen) {
+			return
+		}
+		hook(a)
+		return
+	}
+
+	callVoiceStateMu.Lock()
+	st.hasTeardownGen = true
+	st.pendingTeardownID = gen
+	callVoiceStateMu.Unlock()
+	defer func() {
+		callVoiceStateMu.Lock()
+		st.hasTeardownGen = false
+		st.pendingTeardownID = 0
+		callVoiceStateMu.Unlock()
+	}()
+	a.stopModuleVoiceRoute()
+}
+
+func (a *app) tryBeginAsyncVoiceRouteStart() bool {
+	st := getCallVoiceState(a)
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	if st.routeStartBusy {
+		return false
+	}
+	st.routeStartBusy = true
+	return true
+}
+
+func (a *app) finishAsyncVoiceRouteStart() {
+	st := getCallVoiceState(a)
+	callVoiceStateMu.Lock()
+	st.routeStartBusy = false
+	callVoiceStateMu.Unlock()
+}
+
+func (a *app) cachedAudioHostUSBDevice(maxAge time.Duration) *usbDeviceStatus {
+	st := getCallVoiceState(a)
+	callVoiceStateMu.Lock()
+	defer callVoiceStateMu.Unlock()
+	if st.cachedUSBDevice != nil && time.Since(st.cachedUSBAt) < maxAge {
+		return st.cachedUSBDevice
+	}
+	return nil
+}
+
+func (a *app) storeAudioHostUSBDevice(dev *usbDeviceStatus) {
+	st := getCallVoiceState(a)
+	callVoiceStateMu.Lock()
+	st.cachedUSBDevice = dev
+	st.cachedUSBAt = time.Now()
+	callVoiceStateMu.Unlock()
+}
 
 type callRecord struct {
 	ID        string     `json:"id"`
@@ -221,6 +376,7 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 	a.callMu.Lock()
 	var notify *callRecord
 	callEnded := false
+	var endedGen uint64
 	if selected == nil {
 		if a.activeCall != nil {
 			ended := now
@@ -241,14 +397,16 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 			// Only tear down the module voice route when a call actually
 			// ended; idle polls must not stop a route prepared in advance.
 			callEnded = true
+			endedGen = a.currentCallGeneration()
 		}
-		a.callMu.Unlock()
-		a.callMu.RLock()
 		swiftAudioHost := a.swiftAudioHost
-		a.callMu.RUnlock()
-		if a.audio != nil && !swiftAudioHost && !a.audioManualSet && a.audio.isRunning() {
+		audioManualSet := a.audioManualSet
+		a.callMu.Unlock()
+		if a.audio != nil && !swiftAudioHost && !audioManualSet && a.audio.isRunning() {
 			a.audio.stop()
+			a.callMu.Lock()
 			a.lastAudioHealthLog = time.Time{}
+			a.callMu.Unlock()
 			log.Printf("voice audio routing stopped")
 		}
 		if callEnded {
@@ -256,10 +414,13 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 			a.moduleVoiceReadyLogged = false
 			a.moduleVoiceMu.Unlock()
 			releaseCallAudio()
-			go func() {
-				time.Sleep(1500 * time.Millisecond)
-				a.stopModuleVoiceRoute()
-			}()
+			delay := getCallVoiceTeardownDelay()
+			go func(gen uint64, d time.Duration) {
+				if d > 0 {
+					time.Sleep(d)
+				}
+				a.stopModuleVoiceRouteForGeneration(gen)
+			}(endedGen, delay)
 		}
 		return
 	}
@@ -275,6 +436,7 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 			UpdatedAt: now,
 		}
 		a.activeCall = record
+		a.bumpCallGeneration()
 		if selected.State == "active" {
 			a.callActiveAt = now
 		} else {
@@ -293,6 +455,7 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 			log.Printf("call state %q -> %q (number=%q)", prevState, selected.State, selected.Number)
 			if selected.State == "active" {
 				a.callActiveAt = now
+				a.bumpCallGeneration()
 			}
 		}
 		a.activeCall.UpdatedAt = now
@@ -305,6 +468,9 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 			notify = &copy
 		}
 	}
+	swiftAudioHost := a.swiftAudioHost
+	audioManualSet := a.audioManualSet
+	activeGen := a.currentCallGeneration()
 	a.callMu.Unlock()
 
 	if notify != nil {
@@ -312,11 +478,6 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 			a.callNotifier(*notify)
 		}
 	}
-	// Match MaVo's verified lifecycle: the call is established first and media
-	// starts only after CLCC reports one active voice call.
-	a.callMu.RLock()
-	swiftAudioHost := a.swiftAudioHost
-	a.callMu.RUnlock()
 	// Pre-deploy the module voice runtime (drivers + helper + ACDB calibration)
 	// while the call is still dialing/ringing — without touching audio_enable or
 	// UAC — so pickup skips the ~2 s USB file push and enters RUNNING right away.
@@ -329,44 +490,92 @@ func (a *app) applyCallPoll(calls []parsedCall, now time.Time) {
 	if selected.State == "active" && scopedUSBSession != 0 && !acquireCallAudio() {
 		return
 	}
+	// Match MaVo's verified lifecycle: the call is established first and media
+	// starts only after CLCC reports one active voice call. Run route setup
+	// asynchronously off applyCallPoll so AT+CLCC polling never stalls 10-30 s
+	// during ADB retries and hang-ups are noticed promptly.
 	if selected.State == "active" && swiftAudioHost {
-		if err := a.ensureModuleVoiceRoute(); err != nil {
-			log.Printf("module voice route start for native MaVo host failed: %v", err)
-		} else {
-			a.moduleVoiceMu.Lock()
-			shouldLog := !a.moduleVoiceReadyLogged
-			a.moduleVoiceReadyLogged = true
-			a.moduleVoiceMu.Unlock()
-			if shouldLog {
-				log.Printf("module voice route ready for native MaVo audio host")
-			}
+		if a.tryBeginAsyncVoiceRouteStart() {
+			go func(gen uint64) {
+				defer a.finishAsyncVoiceRouteStart()
+				var err error
+				if hook := getTestEnsureModuleVoiceRouteHook(); hook != nil {
+					err = hook(a)
+				} else {
+					err = a.ensureModuleVoiceRoute()
+				}
+				if err != nil {
+					log.Printf("module voice route start for native MaVo host failed: %v", err)
+					return
+				}
+				// Guard against the call ending while ensureModuleVoiceRoute was running.
+				a.callMu.RLock()
+				stillActive := a.activeCall != nil && a.currentCallGeneration() == gen
+				a.callMu.RUnlock()
+				if !stillActive {
+					return
+				}
+				a.moduleVoiceMu.Lock()
+				shouldLog := !a.moduleVoiceReadyLogged
+				a.moduleVoiceReadyLogged = true
+				a.moduleVoiceMu.Unlock()
+				if shouldLog {
+					log.Printf("module voice route ready for native MaVo audio host")
+				}
+			}(activeGen)
 		}
-	} else if selected.State == "active" && a.audio != nil && !a.audioManualSet && !a.audio.isRunning() {
-		if err := a.ensureModuleVoiceRoute(); err != nil {
-			log.Printf("module voice route start after active CLCC failed: %v", err)
-		} else if err := a.audio.start(); err != nil {
-			log.Printf("voice audio start failed: %v", err)
-		} else {
-			log.Printf("voice audio routing started")
-			if devs := a.audio.audioDevices(); len(devs) > 0 {
-				log.Printf("voice audio devices: mod_in=%q mod_out=%q mac_in=%q mac_out=%q formats=%q",
-					devs["mod_in"], devs["mod_out"], devs["mac_in"], devs["mac_out"],
-					a.audio.formats())
-			}
+	} else if selected.State == "active" && a.audio != nil && !audioManualSet && !a.audio.isRunning() {
+		if a.tryBeginAsyncVoiceRouteStart() {
+			go func(gen uint64) {
+				defer a.finishAsyncVoiceRouteStart()
+				var err error
+				if hook := getTestEnsureModuleVoiceRouteHook(); hook != nil {
+					err = hook(a)
+				} else {
+					err = a.ensureModuleVoiceRoute()
+				}
+				if err != nil {
+					log.Printf("module voice route start after active CLCC failed: %v", err)
+					return
+				}
+				a.callMu.RLock()
+				stillActive := a.activeCall != nil && !a.audioManualSet && a.currentCallGeneration() == gen
+				a.callMu.RUnlock()
+				if !stillActive || a.audio.isRunning() {
+					return
+				}
+				if err := a.audio.start(); err != nil {
+					log.Printf("voice audio start failed: %v", err)
+				} else {
+					log.Printf("voice audio routing started")
+					if devs := a.audio.audioDevices(); len(devs) > 0 {
+						log.Printf("voice audio devices: mod_in=%q mod_out=%q mac_in=%q mac_out=%q formats=%q",
+							devs["mod_in"], devs["mod_out"], devs["mac_in"], devs["mac_out"],
+							a.audio.formats())
+					}
+				}
+			}(activeGen)
 		}
 	}
 	// Throttled audio health snapshot while a call is up: whether the module's
 	// USB audio is actually delivering voice (mod_in/far) and the Mac side is
 	// consuming it (mac_out), so a silent path is easy to trace.
-	if a.audio != nil && a.audio.isRunning() && time.Since(a.lastAudioHealthLog) >= 6*time.Second {
-		a.lastAudioHealthLog = time.Now()
-		_, farPeak, nearPeak, _ := a.audio.state()
-		stats := a.audio.audioStats()
-		farLive, nearLive, farOutLive, nearOutLive := a.audio.live()
-		log.Printf("audio health: far_peak=%.4f near_peak=%.4f far_live=%.4f near_live=%.4f far_out=%.4f near_out=%.4f mod_in=%d mod_out=%d mac_in=%d mac_out=%d far_ring=%d fmt_chg=%q",
-			farPeak, nearPeak, farLive, nearLive, farOutLive, nearOutLive,
-			stats["mod_in_calls"], stats["mod_out_calls"], stats["mac_in_calls"], stats["mac_out_calls"],
-			stats["far_ring_used"], a.audio.formatChanges())
+	if a.audio != nil && a.audio.isRunning() {
+		a.callMu.Lock()
+		shouldLogHealth := time.Since(a.lastAudioHealthLog) >= 6*time.Second
+		if shouldLogHealth {
+			a.lastAudioHealthLog = time.Now()
+		}
+		a.callMu.Unlock()
+		if shouldLogHealth {
+			_, farPeak, nearPeak, _ := a.audio.state()
+			stats := a.audio.audioStats()
+			farLive, nearLive, farOutLive, nearOutLive := a.audio.live()
+			log.Printf("audio health: far_peak=%.4f near_peak=%.4f far_live=%.4f near_live=%.4f far_out=%.4f near_out=%.4f mod_in=%d mod_out=%d mac_in=%d mac_out=%d far_ring=%d fmt_chg=%q",
+				farPeak, nearPeak, farLive, nearLive, farOutLive, nearOutLive,
+				stats["mod_in_calls"], stats["mod_out_calls"], stats["mac_in_calls"], stats["mac_out_calls"],
+				stats["far_ring_used"], a.audio.formatChanges())
+		}
 	}
 }
 
@@ -696,7 +905,10 @@ func (a *app) audioMute(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) audioRecord(w http.ResponseWriter, r *http.Request) {
-	if a.swiftAudioHost && runtime.GOOS == "windows" {
+	a.callMu.RLock()
+	swiftHost := a.swiftAudioHost
+	a.callMu.RUnlock()
+	if swiftHost && runtime.GOOS == "windows" {
 		// The tray app records; it follows this flag.
 		var body struct {
 			Action string `json:"action"`
@@ -716,7 +928,7 @@ func (a *app) audioRecord(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"recording": recording})
 		return
 	}
-	if a.swiftAudioHost {
+	if swiftHost {
 		writeError(w, http.StatusConflict, "MaVo 音频策略已接管媒体；录音观察器尚未接入，避免影响实时音频")
 		return
 	}
@@ -785,10 +997,20 @@ func (a *app) audioHostConfig(w http.ResponseWriter, _ *http.Request) {
 	// Avoid shelling out to ioreg on every fast poll while waiting for routeReady;
 	// once the route is ready, always refresh the live USB identity for CoreAudio UAC.
 	var device *usbDeviceStatus
-	if !routeReady && a.usbDevice != nil {
-		device = a.usbDevice
+	if !routeReady {
+		if cached := a.cachedAudioHostUSBDevice(2 * time.Second); cached != nil {
+			device = cached
+		} else {
+			device = a.currentUSBDevice()
+			if device != nil {
+				a.storeAudioHostUSBDevice(device)
+			}
+		}
 	} else {
 		device = discoverDJIUSBDevice()
+		if device != nil {
+			a.storeAudioHostUSBDevice(device)
+		}
 	}
 	if device == nil {
 		writeError(w, http.StatusBadGateway, "未找到模块 USB 身份")

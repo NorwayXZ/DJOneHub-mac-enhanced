@@ -76,7 +76,7 @@ struct MaVoUACProbe {
     _Atomic uint64_t callback_sequence;
     UACPCMRing downlink_ring;
     UACPCMRing uplink_ring;
-    _Atomic int uplink_flush_requested;
+    _Atomic uint64_t uplink_flush_upto;
 };
 
 typedef struct {
@@ -573,17 +573,8 @@ static int apple_usb_audio_uid_endpoint(
     if (parsed == 0) {
         return 0;
     }
-    char canonical_location[9] = {0};
-    snprintf(
-        canonical_location,
-        sizeof(canonical_location),
-        "%x",
-        (unsigned int)parsed
-    );
-    if (strlen(canonical_location) != location_length ||
-        memcmp(location_start, canonical_location, location_length) != 0) {
-        return 0;
-    }
+    /* Accept 1..8 hex digits case-insensitively, including zero-padded
+     * location IDs (all characters were already validated by hex_digit_value). */
     *location_id = parsed;
     *interface_number = parsed_interface;
     return 1;
@@ -1011,12 +1002,27 @@ static void write_output_pcm(
     if (probe == NULL || output_data == NULL) {
         return;
     }
-    if (atomic_exchange_explicit(
-            &probe->uplink_flush_requested,
-            0,
-            memory_order_acq_rel
-        ) != 0) {
-        pcm_ring_discard_from_consumer(&probe->uplink_ring);
+    uint64_t flush_upto = atomic_load_explicit(
+        &probe->uplink_flush_upto,
+        memory_order_acquire
+    );
+    uint64_t read_index = atomic_load_explicit(
+        &probe->uplink_ring.read_index,
+        memory_order_relaxed
+    );
+    if (flush_upto > read_index) {
+        uint64_t write_index = atomic_load_explicit(
+            &probe->uplink_ring.write_index,
+            memory_order_acquire
+        );
+        if (flush_upto > write_index) {
+            flush_upto = write_index;
+        }
+        atomic_store_explicit(
+            &probe->uplink_ring.read_index,
+            flush_upto,
+            memory_order_release
+        );
     }
 
     for (UInt32 buffer_index = 0;
@@ -1221,7 +1227,7 @@ MaVoUACProbe *mavo_uac_probe_create(void) {
             !atomic_is_lock_free(&probe->downlink_ring.write_index) ||
             !atomic_is_lock_free(&probe->uplink_ring.read_index) ||
             !atomic_is_lock_free(&probe->uplink_ring.write_index) ||
-            !atomic_is_lock_free(&probe->uplink_flush_requested)) {
+            !atomic_is_lock_free(&probe->uplink_flush_upto)) {
             free(probe);
             return NULL;
         }
@@ -1359,7 +1365,8 @@ static int probe_has_unresolved_io(const MaVoUACProbe *probe) {
     return probe != NULL &&
         (probe->input.running || probe->output.running ||
          probe->input.io_proc_id != NULL || probe->output.io_proc_id != NULL ||
-         probe->input.sample_rate_changed || probe->output.sample_rate_changed);
+         probe->input.sample_rate_changed || probe->output.sample_rate_changed ||
+         atomic_load_explicit(&probe->callbacks_in_flight, memory_order_acquire) != 0);
 }
 
 int mavo_uac_probe_stop(MaVoUACProbe *probe) {
@@ -1404,6 +1411,17 @@ void mavo_uac_probe_close(MaVoUACProbe *probe) {
         return;
     }
     (void)mavo_uac_probe_stop(probe);
+    /* Wait briefly for any already-dispatched CoreAudio IOProc invocation to
+     * finish unwinding before declaring cleanup resolved or clearing fields. */
+    if (!probe->input.running && !probe->output.running &&
+        probe->input.io_proc_id == NULL && probe->output.io_proc_id == NULL) {
+        for (int wait_ms = 0; wait_ms < 100; wait_ms++) {
+            if (atomic_load_explicit(&probe->callbacks_in_flight, memory_order_acquire) == 0) {
+                break;
+            }
+            usleep(1000);
+        }
+    }
     if (probe_has_unresolved_io(probe)) {
         return;
     }
@@ -2055,7 +2073,7 @@ int mavo_uac_probe_start_pcm_bridge(MaVoUACProbe *probe) {
     atomic_store_explicit(&probe->callback_sequence, 0, memory_order_relaxed);
     pcm_ring_reset(&probe->downlink_ring);
     pcm_ring_reset(&probe->uplink_ring);
-    atomic_store_explicit(&probe->uplink_flush_requested, 0, memory_order_relaxed);
+    atomic_store_explicit(&probe->uplink_flush_upto, 0, memory_order_relaxed);
 
     OSStatus status = AudioDeviceCreateIOProcID(
         probe->input.device_id,
@@ -2161,11 +2179,26 @@ void mavo_uac_probe_flush_uplink_pcm(MaVoUACProbe *probe) {
     if (probe == NULL) {
         return;
     }
-    atomic_store_explicit(
-        &probe->uplink_flush_requested,
-        1,
-        memory_order_release
+    /* Capture the current write cursor so only frames queued BEFORE this flush
+     * are skipped by the output IOProc; frames written immediately after (e.g.
+     * pickup greeting on the same tick) are preserved without clipping. */
+    uint64_t target = atomic_load_explicit(
+        &probe->uplink_ring.write_index,
+        memory_order_acquire
     );
+    uint64_t observed = atomic_load_explicit(
+        &probe->uplink_flush_upto,
+        memory_order_relaxed
+    );
+    while (target > observed &&
+           !atomic_compare_exchange_weak_explicit(
+               &probe->uplink_flush_upto,
+               &observed,
+               target,
+               memory_order_release,
+               memory_order_relaxed
+           )) {
+    }
 }
 
 void mavo_uac_probe_flush_pcm(MaVoUACProbe *probe) {

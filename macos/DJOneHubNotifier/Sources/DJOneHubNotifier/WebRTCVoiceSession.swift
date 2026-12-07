@@ -242,6 +242,7 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
     var tag = ""
     var onHeardDelta: ((String) -> Void)?
     var onSaidDelta: ((String) -> Void)?
+    var onTurnSkipped: (() -> Void)?
     var onError: ((String) -> Void)?
     var onReady: ((Int) -> Void)?
 
@@ -250,9 +251,13 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
     private let queue = DispatchQueue(label: "djonehub.ai.webrtc")
     private var codec: NativeOpusCodec?
     private var closed = false
+    /// Local pion DataChannel transport opened (does NOT mean upstream OpenAI accepted session config).
     private var ready = false
+    /// True once at least one non-error OpenAI DataChannel event arrived.
+    private var upstreamSessionActive = false
     private var baseInstructions = ""
     private var initialTurnDetection: [String: Any]?
+    private var initialInputTranscription: [String: Any]?
     private var queuedResponse: [String: Any]?
     private var answerAfterCurrent = false
     private var connectedAt = Date()
@@ -262,10 +267,16 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
     private static let speechRMSThreshold = 0.004
     /// Coalesces multi-item Realtime responses so `onSaid` fires once per turn.
     private var responseTranscriptParts: [String] = []
+    /// Coalesces multi-pause transcriptions during long-sentence hold into ONE `onHeard` bubble.
+    private var longHoldActive = false
+    private var pendingHoldRelease = false
+    private var longHoldHeardParts: [String] = []
+    private var holdFlushGen: UInt64 = 0
 
     // Caption flush timers for continuous translation mode
     private var heardText = ""
     private var saidText = ""
+    private var inputSpeaking = false
     private var heardGen = 0
     private var saidGen = 0
     private static let captionPause: TimeInterval = 1.1
@@ -281,6 +292,16 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
         super.init()
     }
 
+    private static func loadLocalAPIToken() -> String? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let tokenURL = appSupport.appendingPathComponent("DJOneHub/api-token")
+        guard let raw = try? String(contentsOf: tokenURL, encoding: .utf8) else { return nil }
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
+    }
+
     func connect(base: String, key: String, session: [String: Any]) {
         guard let opus = NativeOpusCodec() else {
             onError?("本机 Opus 编码器初始化失败")
@@ -291,16 +312,24 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
             return
         }
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.closed else { return }
             self.codec = opus
             self.connectedAt = Date()
             self.baseInstructions = session["instructions"] as? String ?? ""
             if let audio = session["audio"] as? [String: Any],
-               let input = audio["input"] as? [String: Any],
-               let td = input["turn_detection"] as? [String: Any] {
-                self.initialTurnDetection = td
+               let input = audio["input"] as? [String: Any] {
+                if let td = input["turn_detection"] as? [String: Any] {
+                    self.initialTurnDetection = td
+                }
+                if let tr = input["transcription"] as? [String: Any] {
+                    self.initialInputTranscription = tr
+                }
             }
-            let task = URLSession.shared.webSocketTask(with: url)
+            var request = URLRequest(url: url)
+            if let token = Self.loadLocalAPIToken() {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            let task = URLSession.shared.webSocketTask(with: request)
             self.task = task
             task.resume()
             let initPayload: [String: Any] = [
@@ -314,8 +343,7 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
             self.receive()
             self.queue.asyncAfter(deadline: .now() + 9.0) { [weak self] in
                 guard let self, !self.closed, !self.ready else { return }
-                self.closed = true
-                self.task?.cancel(with: .normalClosure, reason: nil)
+                self.terminateOnQueue(sendSessionClose: false)
                 self.onError?("WebRTC UDP 通道 9 秒未连通")
             }
         }
@@ -383,6 +411,19 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
         guard bridgeMode == .realtime else { return }
         queue.async { [weak self] in
             guard let self, !self.closed, self.ready else { return }
+            self.longHoldActive = active
+            if active {
+                self.pendingHoldRelease = false
+                self.holdFlushGen &+= 1
+            } else {
+                self.pendingHoldRelease = true
+                self.holdFlushGen &+= 1
+                let gen = self.holdFlushGen
+                self.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, !self.closed, self.holdFlushGen == gen else { return }
+                    self.flushLongHoldHeardIfNeeded()
+                }
+            }
             var td = self.initialTurnDetection ?? [
                 "type": "server_vad",
                 "threshold": 0.5,
@@ -408,6 +449,30 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
                     ] as [String: Any],
                 ])
             }
+        }
+    }
+
+    /// Updates input STT language lock mid-call when the user switches customer language.
+    func setInputTranscriptionLanguage(_ code: String?) {
+        guard bridgeMode == .realtime else { return }
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            var tr = self.initialInputTranscription ?? ["model": "gpt-4o-transcribe"]
+            if let code, !code.isEmpty {
+                tr["language"] = code
+            } else {
+                tr.removeValue(forKey: "language")
+            }
+            self.initialInputTranscription = tr
+            guard self.ready else { return }
+            AICallLog.write("\(self.tag) webrtc: input transcription language -> \(code ?? "auto")")
+            self.sendText([
+                "type": "session.update",
+                "session": [
+                    "type": "realtime",
+                    "audio": ["input": ["transcription": tr]],
+                ] as [String: Any],
+            ])
         }
     }
 
@@ -442,17 +507,36 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
 
     func close() {
         queue.async { [weak self] in
-            guard let self, !self.closed else { return }
-            self.closed = true
-            self.flushTranslationDrafts()
-            if self.bridgeMode == .translation && self.ready {
-                self.sendText(["type": "session.close"])
+            self?.terminateOnQueue(sendSessionClose: true)
+        }
+    }
+
+    /// Runs strictly on `queue`. Always releases `task` and `codec` (`AudioConverterRef`).
+    private func terminateOnQueue(sendSessionClose: Bool) {
+        let wasClosed = closed
+        closed = true
+        let wasReady = ready
+        ready = false
+        longHoldActive = false
+        pendingHoldRelease = false
+        holdFlushGen &+= 1
+        if !wasClosed {
+            flushLongHoldHeardIfNeeded()
+            flushTranslationDrafts()
+            if sendSessionClose && bridgeMode == .translation && wasReady {
+                sendText(["type": "session.close"])
             }
-            let t = self.task
-            self.task = nil
-            self.codec = nil
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
-                t?.cancel(with: .normalClosure, reason: nil)
+        }
+        let t = task
+        task = nil
+        codec = nil
+        if let t {
+            if sendSessionClose && bridgeMode == .translation && wasReady {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+                    t.cancel(with: .normalClosure, reason: nil)
+                }
+            } else {
+                t.cancel(with: .normalClosure, reason: nil)
             }
         }
     }
@@ -492,29 +576,35 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
         guard let data = try? JSONSerialization.data(withJSONObject: event),
               let text = String(data: data, encoding: .utf8) else { return }
         task?.send(.string(text)) { [weak self] error in
-            if let error, let self, !self.closed {
+            guard let error, let self else { return }
+            self.queue.async {
+                guard !self.closed else { return }
                 self.onError?("WebRTC 桥断开：\(error.localizedDescription)")
             }
         }
     }
 
     private func receive() {
-        task?.receive { [weak self] result in
-            guard let self, !self.closed else { return }
-            switch result {
-            case .failure(let err):
-                self.closed = true
-                self.onError?("WebRTC 本地桥失败：\(err.localizedDescription)")
-            case .success(let message):
-                switch message {
-                case .data(let opus):
-                    self.queue.async { self.handleOpus(opus) }
-                case .string(let text):
-                    self.queue.async { self.handleText(text) }
-                @unknown default:
-                    break
+        let currentTask = task
+        currentTask?.receive { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.closed, self.task === currentTask else { return }
+                switch result {
+                case .failure(let err):
+                    self.terminateOnQueue(sendSessionClose: false)
+                    self.onError?("WebRTC 本地桥失败：\(err.localizedDescription)")
+                case .success(let message):
+                    switch message {
+                    case .data(let opus):
+                        self.handleOpus(opus)
+                    case .string(let text):
+                        self.handleText(text)
+                    @unknown default:
+                        break
+                    }
+                    self.receive()
                 }
-                self.receive()
             }
         }
     }
@@ -555,10 +645,13 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
                 ready = true
                 if let r = queuedResponse { queuedResponse = nil; sendText(r) }
                 onReady?(ms)
+            case "ice_state":
+                let st = (event["state"] as? String) ?? "unknown"
+                AICallLog.write("\(tag) webrtc ice_state: \(st)")
             case "error":
                 let msg = (event["message"] as? String) ?? "WebRTC 错误"
                 AICallLog.write("\(tag) webrtc bridge error: \(msg)")
-                closed = true
+                terminateOnQueue(sendSessionClose: false)
                 onError?(msg)
             default:
                 break
@@ -567,6 +660,9 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
         }
 
         guard let type = event["type"] as? String else { return }
+        if type != "error" {
+            upstreamSessionActive = true
+        }
         if !type.hasSuffix(".delta") {
             AICallLog.write("\(tag) rtc " + (type == "error" ? "error \(text.prefix(300))" : type))
         }
@@ -582,15 +678,21 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
         switch type {
         case "session.input_transcript.delta":
             guard let d = event["delta"] as? String, !d.isEmpty else { return }
-            if heardText.isEmpty { onSpeechStarted?() }
+            if !inputSpeaking {
+                inputSpeaking = true
+                onSpeechStarted?()
+            }
             heardText += d
             onHeardDelta?(d)
             heardGen += 1
             let gen = heardGen
             queue.asyncAfter(deadline: .now() + Self.captionPause) { [weak self] in
-                guard let self, self.heardGen == gen else { return }
+                guard let self, !self.closed, self.heardGen == gen else { return }
+                let wasSpeaking = self.inputSpeaking
+                self.inputSpeaking = false
                 let t = self.heardText.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.heardText = ""
+                if wasSpeaking { self.onSpeechStopped?() }
                 if !t.isEmpty { self.onHeard?(t) }
             }
         case "session.output_transcript.delta":
@@ -600,7 +702,7 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
             saidGen += 1
             let gen = saidGen
             queue.asyncAfter(deadline: .now() + Self.captionPause) { [weak self] in
-                guard let self, self.saidGen == gen else { return }
+                guard let self, !self.closed, self.saidGen == gen else { return }
                 let t = self.saidText.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.saidText = ""
                 if !t.isEmpty { self.onSaid?(t) }
@@ -608,7 +710,13 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
         case "error":
             let err = event["error"] as? [String: Any]
             let msg = (err?["message"] as? String) ?? "未知错误"
-            if !ready { onError?("WebRTC 同传出错：\(msg)") }
+            let code = (err?["code"] as? String) ?? ""
+            if Self.harmlessErrors.contains(code) { break }
+            // Always surface OpenAI translation DataChannel errors even after
+            // transport `_bridge: "ready"` so automatic fallback can trigger.
+            AICallLog.write("\(tag) webrtc translation upstream error (\(code)): \(msg)")
+            terminateOnQueue(sendSessionClose: false)
+            onError?("WebRTC 同传出错：\(msg)")
         default:
             break
         }
@@ -628,13 +736,25 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
             }
         case "conversation.item.input_audio_transcription.completed":
             if let t = (event["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-                onHeard?(t)
+                if longHoldActive {
+                    // Coalesce multi-pause transcriptions during long-sentence hold into
+                    // one turn ID instead of pushing N orphaned IDs onto the FIFO queue.
+                    longHoldHeardParts.append(t)
+                } else if pendingHoldRelease {
+                    longHoldHeardParts.append(t)
+                    flushLongHoldHeardIfNeeded()
+                } else {
+                    onHeard?(t)
+                }
             }
         case "input_audio_buffer.speech_started":
             onSpeechStarted?()
         case "input_audio_buffer.speech_stopped":
             onSpeechStopped?()
         case "response.done":
+            if pendingHoldRelease {
+                flushLongHoldHeardIfNeeded()
+            }
             if !responseTranscriptParts.isEmpty {
                 let merged = responseTranscriptParts.joined(separator: " ")
                 responseTranscriptParts.removeAll(keepingCapacity: true)
@@ -648,25 +768,45 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
             let err = event["error"] as? [String: Any]
             let msg = (err?["message"] as? String) ?? "未知错误"
             let code = (err?["code"] as? String) ?? ""
-            if code == "conversation_already_has_active_response" || msg.lowercased().contains("active response in progress") {
+            let lower = msg.lowercased()
+            if code == "conversation_already_has_active_response" || lower.contains("active response in progress") {
                 answerAfterCurrent = true
             } else if Self.harmlessErrors.contains(code) {
                 break
-            } else if ready {
-                AICallLog.write("\(tag) rtc non-fatal error \(code): \(msg)")
-            } else {
+            } else if !upstreamSessionActive ||
+                lower.contains("model") ||
+                lower.contains("quota") ||
+                lower.contains("billing") ||
+                lower.contains("auth") ||
+                lower.contains("invalid_api_key") ||
+                lower.contains("session") {
+                terminateOnQueue(sendSessionClose: false)
                 onError?("WebRTC AI 出错：\(msg)")
+            } else {
+                AICallLog.write("\(tag) rtc non-fatal error \(code): \(msg)")
             }
         default:
             break
         }
     }
 
+    private func flushLongHoldHeardIfNeeded() {
+        pendingHoldRelease = false
+        holdFlushGen &+= 1
+        guard !longHoldHeardParts.isEmpty else { return }
+        let merged = longHoldHeardParts.joined(separator: " ")
+        longHoldHeardParts.removeAll(keepingCapacity: true)
+        if !merged.isEmpty { onHeard?(merged) }
+    }
+
     private func flushTranslationDrafts() {
         heardGen += 1
         saidGen += 1
+        let wasSpeaking = inputSpeaking
+        inputSpeaking = false
         let h = heardText.trimmingCharacters(in: .whitespacesAndNewlines)
         heardText = ""
+        if wasSpeaking { onSpeechStopped?() }
         if !h.isEmpty { onHeard?(h) }
         let s = saidText.trimmingCharacters(in: .whitespacesAndNewlines)
         saidText = ""

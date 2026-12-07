@@ -674,13 +674,39 @@ enum CallLanguageMemory {
     }
 }
 
-/// The AI key in Application Support, readable only by this user (0600).
+/// The AI key in Application Support, readable only by this user (0600) and excluded from backups.
 enum KeyFile {
     private static func url(_ name: String) -> URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/DJOneHub/\(name)")
     }
     private static var url: URL { url("ai-call.key") }
+
+    private static func writeAtomic(_ trimmed: String, to path: URL) {
+        if trimmed.isEmpty {
+            try? FileManager.default.removeItem(at: path)
+            return
+        }
+        let dir = path.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var tmp = dir.appendingPathComponent(".\(path.lastPathComponent).tmp-\(UUID().uuidString)")
+        let data = Data(trimmed.utf8)
+        guard FileManager.default.createFile(
+            atPath: tmp.path,
+            contents: data,
+            attributes: [.posixPermissions: 0o600]
+        ) else { return }
+        var excl = URLResourceValues()
+        excl.isExcludedFromBackup = true
+        try? tmp.setResourceValues(excl)
+        if rename(tmp.path, path.path) != 0 {
+            try? FileManager.default.removeItem(at: tmp)
+            return
+        }
+        var target = path
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        try? target.setResourceValues(excl)
+    }
 
     static func read(_ name: String) -> String? {
         guard let text = try? String(contentsOf: url(name), encoding: .utf8) else { return nil }
@@ -689,13 +715,7 @@ enum KeyFile {
     }
 
     static func write(_ key: String, name: String) {
-        let path = url(name)
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { try? FileManager.default.removeItem(at: path); return }
-        try? FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: path.path, contents: Data(trimmed.utf8),
-                                       attributes: [.posixPermissions: 0o600])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+        writeAtomic(key.trimmingCharacters(in: .whitespacesAndNewlines), to: url(name))
     }
 
     static func read() -> String? {
@@ -705,15 +725,7 @@ enum KeyFile {
     }
 
     static func write(_ key: String) {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return
-        }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: url.path, contents: Data(trimmed.utf8),
-                                       attributes: [.posixPermissions: 0o600])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        writeAtomic(key.trimmingCharacters(in: .whitespacesAndNewlines), to: url)
     }
 }
 
@@ -937,6 +949,7 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
     var tag = ""
     var onHeardDelta: ((String) -> Void)?
     var onSaidDelta: ((String) -> Void)?
+    var onTurnSkipped: (() -> Void)?
     var onError: ((String) -> Void)?
     private var awaitingFirstAudio = false
 
@@ -954,6 +967,11 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
     private var answerAfterCurrent = false
     /// Coalesces multi-item Realtime responses so `onSaid` fires once per turn.
     private var responseTranscriptParts: [String] = []
+    /// Coalesces multi-pause transcriptions during long-sentence hold into ONE `onHeard` bubble.
+    private var longHoldActive = false
+    private var pendingHoldRelease = false
+    private var longHoldHeardParts: [String] = []
+    private var holdFlushGen: UInt64 = 0
     private static let harmlessErrors: Set<String> = [
         "response_cancel_not_active",
         "input_audio_buffer_commit_empty",
@@ -967,24 +985,27 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
             onError?("AI 地址无效")
             return
         }
-        var request = URLRequest(url: url)
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        let task = URLSession.shared.webSocketTask(with: request)
-        self.task = task
-        task.resume()
-        baseInstructions = session["instructions"] as? String ?? ""
-        sessionConfig = session
-        receive()
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self, !self.closed, !self.updateSent else { return }
-            self.updateSent = true
-            self.send(["type": "session.update", "session": self.sessionConfig])
-        }
-        queue.asyncAfter(deadline: .now() + 6) { [weak self] in
-            guard let self, !self.closed, !self.ready else { return }
-            AICallLog.write("\(self.tag) no session.updated after 6s, going ahead")
-            self.ready = true
-            if let r = self.queuedResponse { self.queuedResponse = nil; self.send(r) }
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            let task = URLSession.shared.webSocketTask(with: request)
+            self.task = task
+            self.baseInstructions = session["instructions"] as? String ?? ""
+            self.sessionConfig = session
+            task.resume()
+            self.receive()
+            self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, !self.closed, !self.updateSent else { return }
+                self.updateSent = true
+                self.send(["type": "session.update", "session": self.sessionConfig])
+            }
+            self.queue.asyncAfter(deadline: .now() + 6) { [weak self] in
+                guard let self, !self.closed, !self.ready else { return }
+                AICallLog.write("\(self.tag) no session.updated after 6s, going ahead")
+                self.ready = true
+                if let r = self.queuedResponse { self.queuedResponse = nil; self.send(r) }
+            }
         }
     }
 
@@ -1022,6 +1043,33 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Updates inbound STT language lock mid-call when customer language changes.
+    func setInputTranscriptionLanguage(_ code: String?) {
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            var audioCfg = (self.sessionConfig["audio"] as? [String: Any]) ?? [:]
+            var inputCfg = (audioCfg["input"] as? [String: Any]) ?? [:]
+            var tr = (inputCfg["transcription"] as? [String: Any]) ?? ["model": "gpt-4o-transcribe"]
+            if let code, !code.isEmpty {
+                tr["language"] = code
+            } else {
+                tr.removeValue(forKey: "language")
+            }
+            inputCfg["transcription"] = tr
+            audioCfg["input"] = inputCfg
+            self.sessionConfig["audio"] = audioCfg
+            guard self.updateSent else { return }
+            AICallLog.write("\(self.tag) realtime: input transcription language -> \(code ?? "auto")")
+            self.send([
+                "type": "session.update",
+                "session": [
+                    "type": "realtime",
+                    "audio": ["input": ["transcription": tr]],
+                ] as [String: Any],
+            ])
+        }
+    }
+
     func addContextNote(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1043,6 +1091,19 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
     func setLongUtteranceHold(_ active: Bool) {
         queue.async { [weak self] in
             guard let self, !self.closed, self.ready else { return }
+            self.longHoldActive = active
+            if active {
+                self.pendingHoldRelease = false
+                self.holdFlushGen &+= 1
+            } else {
+                self.pendingHoldRelease = true
+                self.holdFlushGen &+= 1
+                let gen = self.holdFlushGen
+                self.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, !self.closed, self.holdFlushGen == gen else { return }
+                    self.flushLongHoldHeardIfNeeded()
+                }
+            }
             var td: [String: Any]
             if let audio = self.sessionConfig["audio"] as? [String: Any],
                let input = audio["input"] as? [String: Any],
@@ -1079,49 +1140,65 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
     }
 
     func requestResponse(_ extra: String? = nil) {
-        var response: [String: Any] = [:]
-        if let extra { response["instructions"] = baseInstructions + "\n\nRight now: " + extra }
-        let event: [String: Any] = ["type": "response.create", "response": response]
         queue.async { [weak self] in
             guard let self, !self.closed else { return }
+            var response: [String: Any] = [:]
+            if let extra { response["instructions"] = self.baseInstructions + "\n\nRight now: " + extra }
+            let event: [String: Any] = ["type": "response.create", "response": response]
             if self.ready { self.send(event) } else { self.queuedResponse = event }
         }
     }
 
     func close() {
         queue.async { [weak self] in
-            guard let self else { return }
-            self.closed = true
-            self.task?.cancel(with: .normalClosure, reason: nil)
-            self.task = nil
+            self?.terminateOnQueue()
         }
     }
 
+    private func terminateOnQueue() {
+        closed = true
+        ready = false
+        longHoldActive = false
+        pendingHoldRelease = false
+        holdFlushGen &+= 1
+        longHoldHeardParts.removeAll()
+        task?.cancel(with: .normalClosure, reason: nil)
+        task = nil
+    }
+
     private func send(_ event: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: event),
+        guard !closed,
+              let data = try? JSONSerialization.data(withJSONObject: event),
               let text = String(data: data, encoding: .utf8) else { return }
         task?.send(.string(text)) { [weak self] error in
-            if let error, let self, !self.closed {
+            guard let error, let self else { return }
+            self.queue.async {
+                guard !self.closed else { return }
                 self.onError?("AI 连接断开：\(error.localizedDescription)")
             }
         }
     }
 
     private func receive() {
-        task?.receive { [weak self] result in
-            guard let self, !self.closed else { return }
-            switch result {
-            case .failure(let error):
-                self.closed = true
-                self.onError?("AI 连接失败：\(error.localizedDescription)")
-            case .success(let message):
-                if case .string(let text) = message { self.handle(text) }
-                if case .data(let data) = message, let text = String(data: data, encoding: .utf8) { self.handle(text) }
-                self.receive()
+        let currentTask = task
+        currentTask?.receive { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.closed, self.task === currentTask else { return }
+                switch result {
+                case .failure(let error):
+                    self.terminateOnQueue()
+                    self.onError?("AI 连接失败：\(error.localizedDescription)")
+                case .success(let message):
+                    if case .string(let text) = message { self.handle(text) }
+                    if case .data(let data) = message, let text = String(data: data, encoding: .utf8) { self.handle(text) }
+                    self.receive()
+                }
             }
         }
     }
 
+    /// Runs strictly on `queue`.
     private func handle(_ text: String) {
         guard let data = text.data(using: .utf8),
               let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1135,16 +1212,14 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
         case "conversation.item.input_audio_transcription.delta":
             if let d = event["delta"] as? String, !d.isEmpty { onHeardDelta?(d) }
         case "session.created":
-            queue.async { [weak self] in
-                guard let self, !self.updateSent else { return }
-                self.updateSent = true
-                self.send(["type": "session.update", "session": self.sessionConfig])
+            if !updateSent {
+                updateSent = true
+                send(["type": "session.update", "session": sessionConfig])
             }
         case "session.updated":
-            queue.async { [weak self] in
-                guard let self, !self.ready else { return }
-                self.ready = true
-                if let r = self.queuedResponse { self.queuedResponse = nil; self.send(r) }
+            if !ready {
+                ready = true
+                if let r = queuedResponse { queuedResponse = nil; send(r) }
             }
         case "response.output_audio.delta", "response.audio.delta":
             if awaitingFirstAudio { awaitingFirstAudio = false; AICallLog.write("\(tag) first audio") }
@@ -1159,7 +1234,14 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
             }
         case "conversation.item.input_audio_transcription.completed":
             if let t = (event["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-                onHeard?(t)
+                if longHoldActive {
+                    longHoldHeardParts.append(t)
+                } else if pendingHoldRelease {
+                    longHoldHeardParts.append(t)
+                    flushLongHoldHeardIfNeeded()
+                } else {
+                    onHeard?(t)
+                }
             }
         case "input_audio_buffer.speech_started":
             onSpeechStarted?()
@@ -1167,15 +1249,17 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
             awaitingFirstAudio = true
             onSpeechStopped?()
         case "response.done":
+            if pendingHoldRelease {
+                flushLongHoldHeardIfNeeded()
+            }
             if !responseTranscriptParts.isEmpty {
                 let merged = responseTranscriptParts.joined(separator: " ")
                 responseTranscriptParts.removeAll(keepingCapacity: true)
                 onSaid?(merged)
             }
-            queue.async { [weak self] in
-                guard let self, self.answerAfterCurrent, !self.closed else { return }
-                self.answerAfterCurrent = false
-                self.send(["type": "response.create", "response": [:] as [String: Any]])
+            if answerAfterCurrent, !closed {
+                answerAfterCurrent = false
+                send(["type": "response.create", "response": [:] as [String: Any]])
             }
         case "error":
             let err = event["error"] as? [String: Any]
@@ -1183,17 +1267,27 @@ final class RealtimeVoiceSession: NSObject, @unchecked Sendable {
             let code = (err?["code"] as? String) ?? ""
             let message = msg.lowercased()
             if code == "conversation_already_has_active_response" || message.contains("active response in progress") {
-                queue.async { [weak self] in self?.answerAfterCurrent = true }
+                answerAfterCurrent = true
             } else if Self.harmlessErrors.contains(code) {
                 break
-            } else if queue.sync(execute: { ready }) {
+            } else if ready {
                 AICallLog.write("\(tag) non-fatal error \(code): \(msg)")
             } else {
+                terminateOnQueue()
                 onError?("AI 出错：\(msg)")
             }
         default:
             break
         }
+    }
+
+    private func flushLongHoldHeardIfNeeded() {
+        pendingHoldRelease = false
+        holdFlushGen &+= 1
+        guard !longHoldHeardParts.isEmpty else { return }
+        let merged = longHoldHeardParts.joined(separator: " ")
+        longHoldHeardParts.removeAll(keepingCapacity: true)
+        if !merged.isEmpty { onHeard?(merged) }
     }
 
     /// Builds OpenAI Realtime session config (used for both WebRTC `/v1/realtime/calls`
@@ -1438,9 +1532,10 @@ final class AICallAssistant: ObservableObject {
             self.label = label
         }
 
-        func retarget(_ lang: String, ownerName: String, glossary: String) {
+        func retarget(_ lang: String, ownerName: String, glossary: String, autoLanguage: Bool = false) {
             language = lang
             let code = CallLanguage.find(lang).code
+            let inboundCode: String? = autoLanguage ? nil : code
             if let live = outbound as? TranslateStreamSession {
                 live.setLanguage(code)
             } else if let rtc = outbound as? WebRTCVoiceSession {
@@ -1453,6 +1548,14 @@ final class AICallAssistant: ObservableObject {
                 cascade.setTargetLanguage(name: lang, code: code)
             } else {
                 outbound.updateInstructions(AICallAssistant.outboundPrompt(ownerName: ownerName, language: lang, glossary: glossary))
+            }
+            // Also update inbound STT language lock so caller recognition tracks the switched language.
+            if let cascadeIn = inbound as? FastCascadeSession {
+                cascadeIn.setSourceLanguage(name: lang, code: inboundCode)
+            } else if let rtcIn = inbound as? WebRTCVoiceSession {
+                rtcIn.setInputTranscriptionLanguage(inboundCode)
+            } else if let wsIn = inbound as? RealtimeVoiceSession {
+                wsIn.setInputTranscriptionLanguage(inboundCode)
             }
         }
 
@@ -1488,8 +1591,25 @@ final class AICallAssistant: ObservableObject {
     private var greetedCallIDs: Set<String> = []
     private var anySpeechObserved = false
 
+    private var previousCallTask: Task<Void, Never>?
+
     func loadPreviousCall(for number: String?, excludingID: String? = nil) {
-        previousCall = AICallHistory.latestRecord(matchingNumber: number, excludingID: excludingID)
+        previousCallTask?.cancel()
+        guard let number, !number.isEmpty else {
+            previousCall = nil
+            return
+        }
+        let targetCallID = excludingID
+        previousCallTask = Task { [weak self] in
+            let found = await AICallHistory.latestRecordAsync(matchingNumber: number, excludingID: targetCallID)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self else { return }
+                if self.callID == nil || self.callID == targetCallID {
+                    self.previousCall = found
+                }
+            }
+        }
     }
 
     private func desiredEngineKey() -> String {
@@ -1525,7 +1645,7 @@ final class AICallAssistant: ObservableObject {
             openAIBase: settings.trimmedBase,
             openAIKey: settings.apiKey,
             openAIVoice: settings.voice,
-            sttProvider: settings.hasSonioxKey ? "soniox" : (settings.hasDeepgramKey ? "deepgram" : "openai"),
+            sttProvider: settings.cascadeSTTProvider,
             sonioxKey: settings.sonioxKey,
             sonioxModel: settings.sonioxModel,
             deepgramKey: settings.deepgramKey,
@@ -1984,7 +2104,9 @@ final class AICallAssistant: ObservableObject {
         if let warm = warmInterpreter, warm.callID == callID, !warm.broken, warm.engineKey == wantEngine {
             pair = warm
             AICallLog.write("timing: using prewarmed interpreter (\(warm.engineKey))")
-            if warm.language != lang { warm.retarget(lang, ownerName: settings.ownerName, glossary: settings.glossary) }
+            if warm.language != lang {
+                warm.retarget(lang, ownerName: settings.ownerName, glossary: settings.glossary, autoLanguage: autoLanguage)
+            }
             warm.setHeadsetMode(settings.headsetMode)
         } else {
             warmInterpreter?.close()
@@ -2012,8 +2134,12 @@ final class AICallAssistant: ObservableObject {
         inbound.onSpeechStopped = { [weak self] in Task { @MainActor in
             self?.noteCustomerSpeechStopped()
         } }
-        inbound.onHeardDelta = { [weak self] d in Task { @MainActor in self?.draft("in.heard", .them, d) } }
+        inbound.onHeardDelta = { [weak self] d in Task { @MainActor in
+            self?.touchCustomerSpeechWatchdog()
+            self?.draft("in.heard", .them, d)
+        } }
         inbound.onSaidDelta = { [weak self] d in Task { @MainActor in
+            self?.touchCustomerSpeechWatchdog()
             self?.setPhase(self?.settings.customerDigestVoiceMode == true ? "客户说话中 · 停嘴后汇总念给你…" : "正在翻成中文给你听…")
             self?.draft("in.said", .them, chinese: true, d)
         } }
@@ -2031,6 +2157,9 @@ final class AICallAssistant: ObservableObject {
             if t.count >= 2 {
                 outbound?.addContextNote("[Context only] The caller just said (Chinese meaning): \(t)")
             }
+        } }
+        inbound.onTurnSkipped = { [weak self] in Task { @MainActor in
+            self?.discardPendingTranslation(inbound: true)
         } }
 
         let outDecimator = PhoneDecimator()
@@ -2066,6 +2195,9 @@ final class AICallAssistant: ObservableObject {
                 }
             }
         }
+        outbound.onTurnSkipped = { [weak self] in Task { @MainActor in
+            self?.discardPendingTranslation(inbound: false)
+        } }
         for s in [inbound, outbound] {
             s.onError = { [weak self] e in Task { @MainActor in
                 self?.handleEngineError(e, failedEngine: engineKey)
@@ -2081,12 +2213,14 @@ final class AICallAssistant: ObservableObject {
         audio.onRemoteAudio = { [weak inbound] pcm in inbound?.appendAudio8k(pcm) }
         // User's Mac mic (wideband 24 kHz!) -> outbound
         let micSpeechLogged = AtomicBool(false)
+        let sendSilenceDuringGate = continuous || engineKey.contains("webrtc")
+            || engineKey.hasPrefix("cascade") || engineKey.contains("+fishclone")
         audio.onLocalAudio = nil
         audio.onLocalAudio24k = { [weak outbound, weak audio] pcm24 in
             if !headset.value {
                 if audio?.isAssistantSounding == true { gate.hold() }
                 if gate.isSpeaking {
-                    if continuous || engineKey.contains("webrtc") {
+                    if sendSilenceDuringGate {
                         outbound?.appendAudio24k(Data(count: pcm24.count))
                     }
                     return
@@ -2128,6 +2262,7 @@ final class AICallAssistant: ObservableObject {
         // First activation for this call: play subtle local ready chime AND immediately
         // push the pre-synthesized pickup greeting onto the phone line (0 ms AI wait!).
         if !greetedCallIDs.contains(callID) {
+            if greetedCallIDs.count >= 200 { greetedCallIDs.removeAll() }
             greetedCallIDs.insert(callID)
             anySpeechObserved = false
             audio.playAssistant(Self.makeReadyChimePCM24k())
@@ -2158,7 +2293,7 @@ final class AICallAssistant: ObservableObject {
         Task { [weak self, weak audio, weak inbound] in
             let deadline = Date().addingTimeInterval(1.2)
             while Date() < deadline {
-                if let self, let g = self.prewarmedGreeting, g.callID == callID {
+                if let self, let g = self.prewarmedGreeting, g.callID == callID, g.languageID == langID {
                     guard self.mode == .translate, self.callID == callID, !self.anySpeechObserved,
                           let audio, let inbound else { return }
                     self.prewarmedGreeting = nil
@@ -2183,14 +2318,15 @@ final class AICallAssistant: ObservableObject {
     private func handleEngineError(_ message: String, failedEngine: String) {
         guard mode == .translate, let callID, let audio else { return }
         AICallLog.write("engine \(failedEngine) failed: \(message)")
-        if failedEngine.hasSuffix("_webrtc") && !webrtcUnavailable {
+        let baseEngine = failedEngine.replacingOccurrences(of: "+fishclone", with: "")
+        if (baseEngine.hasSuffix("_webrtc") || failedEngine.contains("_webrtc")) && !webrtcUnavailable {
             webrtcUnavailable = true
             stopSessions()
             add(.note, "WebRTC UDP 通道连不上（\(message)），已自动切到 WebSocket 继续")
             startTranslate(callID: callID, number: callNumber, audio: audio)
             return
         }
-        if failedEngine.hasPrefix("simultaneous") && !simultaneousUnavailable {
+        if baseEngine.hasPrefix("simultaneous") && !simultaneousUnavailable {
             simultaneousUnavailable = true
             stopSessions()
             add(.note, "同传模型不可用（\(message)），已自动切到 ChatGPT 真人声模式")
@@ -2230,10 +2366,20 @@ final class AICallAssistant: ObservableObject {
         add(.note, "已跳过待播出的外语队列")
     }
 
+    /// Whether the active outbound engine actually supports long-sentence hold
+    /// (true for Cascade, Fish Clone outbound, and OpenAI Realtime; false for
+    /// continuous simultaneous streaming and Gemini Live).
+    var supportsLongSentenceHold: Bool {
+        guard mode == .translate, let out = outboundSession else { return false }
+        if out is FastCascadeSession || out is RealtimeVoiceSession { return true }
+        if out is WebRTCVoiceSession { return !(interpreterPair?.usesContinuousStream ?? true) }
+        return false
+    }
+
     /// Doubao-style long-sentence mode: supports BOTH press-and-hold (release to organize
     /// & translate) AND quick click-toggle (hands-free long explanation).
     func setLongSentenceHold(_ active: Bool) {
-        guard mode == .translate, holdingLongSentence != active else { return }
+        guard mode == .translate, supportsLongSentenceHold, holdingLongSentence != active else { return }
         holdingLongSentence = active
         outboundSession?.setLongUtteranceHold(active)
         if active {
@@ -2270,13 +2416,39 @@ final class AICallAssistant: ObservableObject {
 
     // MARK: Customer Turn-End Auto-Digest ("客户刚说完这段话的意思")
 
+    private var customerSpeakingWatchdog: Task<Void, Never>?
+
+    private func armCustomerSpeechWatchdog() {
+        customerSpeakingWatchdog?.cancel()
+        customerSpeakingWatchdog = Task { [weak self] in
+            // Safety fallback: if an engine drops `onSpeechStopped`, never let
+            // `customerTurnSpeaking` stick `true` forever (which would mute voice-digest mode).
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.customerTurnSpeaking else { return }
+                AICallLog.write("digest: safety watchdog cleared stuck customerTurnSpeaking")
+                self.noteCustomerSpeechStopped()
+            }
+        }
+    }
+
+    private func touchCustomerSpeechWatchdog() {
+        if customerTurnSpeaking {
+            armCustomerSpeechWatchdog()
+        }
+    }
+
     private func noteCustomerSpeechStarted() {
         customerTurnSpeaking = true
         customerTurnTimer?.cancel()
         customerTurnTimer = nil
+        armCustomerSpeechWatchdog()
     }
 
     private func noteCustomerSpeechStopped() {
+        customerSpeakingWatchdog?.cancel()
+        customerSpeakingWatchdog = nil
         customerTurnSpeaking = false
         if !customerTurnCaptionIDs.isEmpty {
             scheduleCustomerTurnDigest()
@@ -2291,6 +2463,8 @@ final class AICallAssistant: ObservableObject {
     }
 
     private func noteUserStartedReplying() {
+        customerSpeakingWatchdog?.cancel()
+        customerSpeakingWatchdog = nil
         customerTurnTimer?.cancel()
         customerTurnTimer = nil
         customerTurnCaptionIDs.removeAll()
@@ -2446,22 +2620,30 @@ final class AICallAssistant: ObservableObject {
                 "response_format": "pcm",
                 "instructions": "Speak naturally, clearly, and slightly briskly in Simplified Mandarin Chinese like a helpful human interpreter whispering the takeaway to your colleague on a live phone call.",
             ])
+            let opened = ChunkedHTTPClient.shared.stream(request: req)
+            defer { opened.handle.cancel() }
+            var statusCode = 0
+            var buf = Data()
+            buf.reserveCapacity(8_192)
             do {
-                let (bytes, resp) = try await URLSession.shared.bytes(for: req)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-                var buf = Data()
-                buf.reserveCapacity(4_096)
-                for try await b in bytes {
+                for try await event in opened.stream {
                     if Task.isCancelled { return }
-                    buf.append(b)
-                    if buf.count >= 3_840 {
-                        audioRef?.playAssistant(buf)
-                        buf.removeAll(keepingCapacity: true)
+                    switch event {
+                    case .response(let code):
+                        statusCode = code
+                        if code != 200 { return }
+                    case .data(let chunk):
+                        guard statusCode == 200, !chunk.isEmpty else { continue }
+                        buf.append(chunk)
+                        if buf.count >= 3_840 {
+                            let emitCount = buf.count & ~1
+                            audioRef?.playAssistant(Data(buf.prefix(emitCount)))
+                            buf.removeFirst(emitCount)
+                        }
                     }
                 }
-                if buf.count >= 2 {
-                    if buf.count % 2 == 1 { buf.removeLast() }
-                    audioRef?.playAssistant(buf)
+                if statusCode == 200, buf.count >= 2 {
+                    audioRef?.playAssistant(Data(buf.prefix(buf.count & ~1)))
                 }
             } catch {}
         }
@@ -2495,7 +2677,7 @@ final class AICallAssistant: ObservableObject {
         }
         language = lang
         if mode == .translate, outboundSession != nil, let pair = interpreterPair {
-            pair.retarget(lang.id, ownerName: settings.ownerName, glossary: settings.glossary)
+            pair.retarget(lang.id, ownerName: settings.ownerName, glossary: settings.glossary, autoLanguage: autoLanguage)
             if auto {
                 autoDetectedOnce = true
                 add(.note, "识别到客户说\(lang.name)，已锁定输出为\(lang.name)（可手动改）")
@@ -2541,10 +2723,12 @@ final class AICallAssistant: ObservableObject {
     ) {
         guard prepare(callID: callID, number: number, audio: audio) else { return }
         self.goal = goal
+        activeAgentScreening = screening
+        activeAgentSpeakFirst = speakFirst
         dropWarmInterpreter()
         usedModes.insert(screening ? "AI 接听" : "AI 代打")
         let agent: AgentSession
-        if let warm = prewarmed, warm.goal == goal, warm.screening == screening {
+        if let warm = prewarmed, !warm.broken, warm.goal == goal, warm.screening == screening {
             agent = warm
             AICallLog.write("timing: using prewarmed AI session")
         } else {
@@ -2552,6 +2736,7 @@ final class AICallAssistant: ObservableObject {
             agent = makeAgent(goal: goal, screening: screening, audio: audio)
         }
         prewarmed = nil
+        activeAgentSession = agent
         let s = agent.session
         audio.onRemoteAudio = { [weak s] pcm in s?.appendAudio8k(pcm) }
         audio.onLocalAudio = nil
@@ -2576,6 +2761,10 @@ final class AICallAssistant: ObservableObject {
     }
 
     func prewarmAgent(goal: String, language: CallLanguage, audio: VoiceAudioService) {
+        if let existing = prewarmed, existing.broken {
+            existing.session.close()
+            prewarmed = nil
+        }
         guard settings.isConfigured, prewarmed == nil else { return }
         self.language = language
         prewarmed = makeAgent(goal: goal, screening: false, audio: audio)
@@ -2587,17 +2776,70 @@ final class AICallAssistant: ObservableObject {
         prewarmed = nil
     }
 
-    var hasPrewarmed: Bool { prewarmed != nil }
+    var hasPrewarmed: Bool {
+        if let warm = prewarmed, !warm.broken { return true }
+        return false
+    }
 
-    private struct AgentSession {
+    private final class AgentSession {
         let session: any VoiceAISession
         let heard: SpeakerGate
         let goal: String
         let screening: Bool
         let ownerText: String
+        let usedWebRTC: Bool
+        var broken = false
+
+        init(
+            session: any VoiceAISession,
+            heard: SpeakerGate,
+            goal: String,
+            screening: Bool,
+            ownerText: String,
+            usedWebRTC: Bool
+        ) {
+            self.session = session
+            self.heard = heard
+            self.goal = goal
+            self.screening = screening
+            self.ownerText = ownerText
+            self.usedWebRTC = usedWebRTC
+        }
     }
 
     private var prewarmed: AgentSession?
+    private var activeAgentSession: AgentSession?
+    private var activeAgentScreening = false
+    private var activeAgentSpeakFirst = true
+
+    private func handleAgentError(_ message: String, agent: AgentSession) {
+        agent.broken = true
+        if prewarmed === agent {
+            AICallLog.write("warm agent error (discarding broken prewarm): \(message)")
+            agent.session.close()
+            prewarmed = nil
+            if agent.usedWebRTC { webrtcUnavailable = true }
+            return
+        }
+        guard mode == .agent, activeAgentSession === agent, let callID, let audio else { return }
+        AICallLog.write("agent error (webrtc=\(agent.usedWebRTC)): \(message)")
+        if agent.usedWebRTC && !webrtcUnavailable {
+            webrtcUnavailable = true
+            stopSessions()
+            add(.note, "Agent WebRTC 通道连不上（\(message)），已自动切到 WebSocket 继续")
+            startAgent(
+                callID: callID,
+                number: callNumber,
+                goal: agent.goal,
+                screening: agent.screening,
+                audio: audio,
+                speakFirst: activeAgentSpeakFirst && !anySpeechObserved,
+                lateStart: true
+            )
+            return
+        }
+        fail(message)
+    }
 
     private func makeAgent(goal: String, screening: Bool, audio: VoiceAudioService) -> AgentSession {
         let owner = settings.ownerName.trimmingCharacters(in: .whitespaces)
@@ -2648,8 +2890,19 @@ final class AICallAssistant: ObservableObject {
             audio?.playAssistant(pcm)
         }
         let heard = SpeakerGate()
+        let agent = AgentSession(
+            session: s,
+            heard: heard,
+            goal: goal,
+            screening: screening,
+            ownerText: ownerText,
+            usedWebRTC: useRTC
+        )
         s.onSpeechStarted = { [weak audio, weak self] in
-            Task { @MainActor in self?.closeDraft("ag.said") }
+            Task { @MainActor in
+                self?.anySpeechObserved = true
+                self?.closeDraft("ag.said")
+            }
             heard.extend(by: 60)
             audio?.clearAssistantUplink()
             audio?.stopAssistantPlayback()
@@ -2658,7 +2911,12 @@ final class AICallAssistant: ObservableObject {
         s.onSaidDelta = { [weak self] d in Task { @MainActor in self?.draft("ag.said", .ai, d) } }
         s.onHeard = { [weak self] t in Task { @MainActor in self?.settle("ag.heard", .them, t, translate: true) } }
         s.onSaid = { [weak self] t in Task { @MainActor in self?.settle("ag.said", .ai, t, translate: true) } }
-        s.onError = { [weak self] e in Task { @MainActor in self?.fail(e) } }
+        s.onError = { [weak self, weak agent] e in
+            Task { @MainActor in
+                guard let self, let agent else { return }
+                self.handleAgentError(e, agent: agent)
+            }
+        }
 
         if let rtc = s as? WebRTCVoiceSession {
             let cfg = RealtimeVoiceSession.config(
@@ -2675,7 +2933,7 @@ final class AICallAssistant: ObservableObject {
         } else {
             Self.connect(s, instructions: instructions, interrupt: true, noiseReduction: "far_field")
         }
-        return AgentSession(session: s, heard: heard, goal: goal, screening: screening, ownerText: ownerText)
+        return agent
     }
 
     private func prepare(callID: String, number: String?, audio: VoiceAudioService) -> Bool {
@@ -2766,9 +3024,24 @@ final class AICallAssistant: ObservableObject {
         saveRecord(summarizing: true, notify: false)
     }
 
+    /// Invoked by `CallCenter` when `maVoAudio.onError` reports a mid-call audio
+    /// bridge failure, so AI sessions pause cleanly instead of spinning silently.
+    func handleAudioError(_ message: String) {
+        dropPrewarmed()
+        dropWarmInterpreter()
+        if mode != .off {
+            fail("通话音频中断：\(message)")
+        } else {
+            lastError = "通话音频中断：\(message)"
+        }
+    }
+
     func callEnded() {
+        if endedCalls.count >= 200 { endedCalls.removeAll() }
         if let warm = warmInterpreter { endedCalls.insert(warm.callID) }
         if let callID { endedCalls.insert(callID) }
+        previousCallTask?.cancel()
+        previousCallTask = nil
         dropPrewarmed()
         dropWarmInterpreter()
         stopSessions()
@@ -2961,6 +3234,7 @@ final class AICallAssistant: ObservableObject {
         sessions = []
         interpreterPair = nil
         outboundSession = nil
+        activeAgentSession = nil
         audio?.onRemoteAudio = nil
         audio?.onLocalAudio = nil
         audio?.onLocalAudio24k = nil
@@ -2968,6 +3242,8 @@ final class AICallAssistant: ObservableObject {
         audio?.setDirectMicPassthrough(false)
         directMicPassthrough = false
         holdingLongSentence = false
+        customerSpeakingWatchdog?.cancel()
+        customerSpeakingWatchdog = nil
         customerTurnTimer?.cancel()
         customerTurnTimer = nil
         customerDigestTask?.cancel()
@@ -3003,15 +3279,51 @@ final class AICallAssistant: ObservableObject {
         return captions.lastIndex { $0.id == id }
     }
 
+    /// Removes the oldest pending turn ID when an MT/translation turn fails or produces
+    /// empty text, preventing an off-by-one permanent desync on subsequent bubbles.
+    private func discardPendingTranslation(inbound: Bool) {
+        if inbound {
+            closeDraft("in.said")
+            if !inboundAwaitingChinese.isEmpty {
+                inboundAwaitingChinese.removeFirst()
+            }
+        } else {
+            closeDraft("out.said")
+            if !outboundAwaitingTranslation.isEmpty {
+                outboundAwaitingTranslation.removeFirst()
+            }
+        }
+    }
+
+    /// Finds the most recent empty-text bubble for `speaker`, skipping intervening
+    /// `.note`/`.digest`/other-speaker bubbles so out-of-order `onSaid` -> `onHeard`
+    /// still pairs accurately without stealing an older completed turn.
+    private func recentEmptyTextIndex(for speaker: AICaption.Speaker) -> Int? {
+        var inspected = 0
+        for idx in stride(from: captions.count - 1, through: 0, by: -1) {
+            let c = captions[idx]
+            if c.speaker == .note || c.speaker == .digest { continue }
+            inspected += 1
+            if inspected > 6 { break }
+            if c.speaker == speaker {
+                return c.text.isEmpty ? idx : nil
+            }
+        }
+        return nil
+    }
+
     private static func joinDelta(_ existing: String, _ delta: String) -> String {
         guard !existing.isEmpty, !delta.isEmpty,
               let last = existing.unicodeScalars.last,
               let first = delta.unicodeScalars.first else {
             return existing + delta
         }
-        let isASCIITail = last.isASCII && (CharacterSet.alphanumerics.contains(last) || ".!?,;:".unicodeScalars.contains(last))
+        // Only insert a space after terminal ASCII punctuation followed by an ASCII
+        // alphanumeric (never between two alphanumerics, which would split English BPE
+        // subwords like "Hel"+"lo" -> "Hel lo" or numbers like "1"+"500" -> "1 500").
+        let isASCIIPunctTail = last.isASCII && ".!?,;:".unicodeScalars.contains(last)
         let isASCIIHead = first.isASCII && CharacterSet.alphanumerics.contains(first)
-        if isASCIITail && isASCIIHead && !(last == "." && CharacterSet.decimalDigits.contains(first)) {
+        if isASCIIPunctTail && isASCIIHead && !(last == "." && CharacterSet.decimalDigits.contains(first)) {
             return existing + " " + delta
         }
         return existing + delta
@@ -3045,8 +3357,7 @@ final class AICallAssistant: ObservableObject {
             target = i
             captions[i].translation = Self.joinDelta(captions[i].translation ?? "", delta)
         } else if !chinese && !outboundTranslation,
-                  let i = captions.lastIndex(where: { $0.speaker == speaker && $0.text.isEmpty }),
-                  i >= captions.count - 2 {
+                  let i = recentEmptyTextIndex(for: speaker) {
             target = i
             captions[i].text = Self.joinDelta(captions[i].text, delta)
         } else {
@@ -3117,8 +3428,7 @@ final class AICallAssistant: ObservableObject {
         } else {
             // Source speech completed without prior deltas (e.g. Deepgram or fast Realtime)
             if (speaker == .them || speaker == .me), mode == .translate,
-               let i = captions.lastIndex(where: { $0.speaker == speaker && $0.text.isEmpty }),
-               i >= captions.count - 2 {
+               let i = recentEmptyTextIndex(for: speaker) {
                 captions[i].text = text
                 affectedID = captions[i].id
             } else {
@@ -3316,11 +3626,11 @@ final class AICallAssistant: ObservableObject {
             let mtModel = s.cascadeMTModel.isEmpty ? "gpt-5.4-nano" : s.cascadeMTModel
             do {
                 let t0 = Date()
-                _ = try await chat("Reply OK")
+                _ = try await chatFast("Reply OK")
                 let ms = Int(Date().timeIntervalSince(t0) * 1000)
                 return "超准听写接力就绪（\(sttLabel) → \(mtModel) 整理意译 → \(ttsName)，意译 \(ms) ms）"
             } catch {
-                return "Soniox 正常，但连不上意译接口：\(error.localizedDescription)"
+                return "\(sttLabel) 正常，但连不上意译接口（\(mtModel)）：\(error.localizedDescription)"
             }
         }
 

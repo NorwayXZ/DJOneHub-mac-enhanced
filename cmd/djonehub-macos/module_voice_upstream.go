@@ -148,6 +148,13 @@ func (a *app) stopModuleVoiceRoute() {
 	a.moduleVoiceOpMu.Lock()
 	defer a.moduleVoiceOpMu.Unlock()
 
+	// If triggered by a delayed post-call teardown, re-verify under moduleVoiceOpMu
+	// that no new call started while waiting for the lock.
+	if gen, guarded := a.pendingTeardownGeneration(); guarded && !a.shouldStopVoiceRouteForGeneration(gen) {
+		log.Printf("module voice: skipping stale delayed stop (gen=%d superseded)", gen)
+		return
+	}
+
 	a.moduleVoiceMu.Lock()
 	if !a.moduleVoiceReady {
 		a.moduleVoiceMu.Unlock()
