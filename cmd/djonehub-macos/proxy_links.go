@@ -66,7 +66,7 @@ func (a *app) proxyLinksAPI(w http.ResponseWriter, r *http.Request) {
 		Name:      "4G 模块",
 		Connected: s.Interface != "" || s.Running,
 		Socks:     proxyListenAddress(),
-		RotateURL: apiBase(r) + "/api/proxy/rotate",
+		RotateURL: appendLocalRotateToken(apiBase(r) + "/api/proxy/rotate"),
 		PublicIP:  s.PublicIP,
 	}
 	link.LANSocks, link.LANRotateURL = lanLinks(link.Socks)

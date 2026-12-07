@@ -14,15 +14,22 @@ import (
 
 func useShareAccounts(t *testing.T, accounts ...shareAccount) {
 	t.Helper()
+	stopShareMeter()
 	saved := fleetStateRoot
 	fleetStateRoot = t.TempDir()
 	shareAccounts.Lock()
 	shareAccounts.modTime, shareAccounts.list = time.Time{}, nil
 	shareAccounts.Unlock()
 	shareMeter.Lock()
-	shareMeter.pending, shareMeter.used, shareMeter.blocked = nil, nil, nil
+	shareMeter.pending, shareMeter.used, shareMeter.usedLoaded, shareMeter.quotas, shareMeter.blocked = nil, nil, nil, nil, nil
+	shareMeter.moduleID = ""
 	shareMeter.Unlock()
-	t.Cleanup(func() { fleetStateRoot = saved })
+	lanHTTPAuthLimiter.reset()
+	socksAuthLimiter.reset()
+	t.Cleanup(func() {
+		stopShareMeter()
+		fleetStateRoot = saved
+	})
 	if err := saveShareAccounts(accounts); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +49,9 @@ func shareSession(t *testing.T, client []byte, payload []byte) ([]byte, bool) {
 	t.Helper()
 	a, b := net.Pipe()
 	dialed := make(chan bool, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		var p cellularProxy
 		p.handleConn(context.Background(), b, "test", func(context.Context, string, string) (net.Conn, error) {
 			dialed <- true
@@ -62,6 +71,8 @@ func shareSession(t *testing.T, client []byte, payload []byte) ([]byte, bool) {
 		a.Close()
 	}()
 	reply, _ := io.ReadAll(a)
+	a.Close()
+	<-done
 	select {
 	case <-dialed:
 		return reply, true
@@ -73,7 +84,7 @@ func shareSession(t *testing.T, client []byte, payload []byte) ([]byte, bool) {
 // tcpLike lets an in-process pipe stand in for the upstream TCP connection.
 type tcpLike struct{ net.Conn }
 
-func (tcpLike) CloseWrite() error { return nil }
+func (t tcpLike) CloseWrite() error { return t.Conn.Close() }
 
 func TestSharePortAlwaysNeedsFriendLogin(t *testing.T) {
 	useShareAccounts(t, shareAccount{ID: "f1", Username: "amy", Password: "pw", Enabled: true})
@@ -168,5 +179,170 @@ func TestSharePageNeedsLogin(t *testing.T) {
 	sharePageHandler(rec, httptest.NewRequest("GET", "/share", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "我的代理流量") {
 		t.Fatal("share page html")
+	}
+}
+
+func TestShareFriendRotateModuleRestrictionAndStripClean(t *testing.T) {
+	useShareAccounts(t,
+		shareAccount{ID: "f1", Username: "amy", Password: "pw", Enabled: true, AllowRotate: true, Modules: []string{"m1"}},
+		shareAccount{ID: "f2", Username: "bob", Password: "pw", Enabled: true, AllowRotate: false},
+	)
+	var gotURI string
+	var gotLANAuth bool
+	h := lanRotateHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotURI = r.URL.RequestURI()
+		gotLANAuth = isLANAuthorized(r.Context())
+		w.WriteHeader(204)
+	}))
+
+	// Module-restricted friend must be rejected on unscoped /api/proxy/rotate.
+	req := httptest.NewRequest("GET", "http://192.168.1.5:7578/api/proxy/rotate?clean=1", nil)
+	req.SetBasicAuth("amy", "pw")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("restricted friend on /api/proxy/rotate: code=%d want 403", rec.Code)
+	}
+
+	// Module-restricted friend must be rejected on another module.
+	req = httptest.NewRequest("GET", "http://192.168.1.5:7578/api/modules/m2/proxy/rotate", nil)
+	req.SetBasicAuth("amy", "pw")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("restricted friend on m2: code=%d want 403", rec.Code)
+	}
+
+	// Friend without AllowRotate is rejected with 403.
+	req = httptest.NewRequest("GET", "http://192.168.1.5:7578/api/proxy/rotate", nil)
+	req.SetBasicAuth("bob", "pw")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("non-rotate friend: code=%d want 403", rec.Code)
+	}
+
+	// Allowed module succeeds, strips clean=1, and tags withLANAuthorized.
+	req = httptest.NewRequest("GET", "http://192.168.1.5:7578/api/modules/m1/proxy/rotate?clean=1&wait=5", nil)
+	req.SetBasicAuth("amy", "pw")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 204 {
+		t.Fatalf("allowed module rotate: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotURI != "/api/modules/m1/proxy/rotate?wait=5" {
+		t.Fatalf("clean param not stripped: got %q", gotURI)
+	}
+	if !gotLANAuth {
+		t.Fatal("lanRotateHandler did not mark context withLANAuthorized")
+	}
+}
+
+func TestShareFlushRevokesModuleRemovedAndDeletedAccounts(t *testing.T) {
+	useShareAccounts(t, shareAccount{ID: "f1", Username: "amy", Password: "pw", Enabled: true, Modules: []string{"m1"}})
+	shareMeter.Lock()
+	shareMeter.moduleID = "m1"
+	shareMeter.Unlock()
+
+	flag := shareBlockFlag("f1")
+	flushShareMeter()
+	if flag.Load() {
+		t.Fatal("allowed account unexpectedly blocked")
+	}
+
+	// Revoke module m1 from f1; flushShareMeter must block open tunnels on m1.
+	if err := saveShareAccounts([]shareAccount{{ID: "f1", Username: "amy", Password: "pw", Enabled: true, Modules: []string{"m2"}}}); err != nil {
+		t.Fatal(err)
+	}
+	flushShareMeter()
+	if !flag.Load() {
+		t.Fatal("module revocation did not block open connection")
+	}
+
+	// Re-allow f1, then delete all accounts (len == 0): must still block f1!
+	if err := saveShareAccounts([]shareAccount{{ID: "f1", Username: "amy", Password: "pw", Enabled: true, Modules: []string{"m1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	flushShareMeter()
+	if flag.Load() {
+		t.Fatal("re-allowed account stayed blocked")
+	}
+	if err := saveShareAccounts(nil); err != nil {
+		t.Fatal(err)
+	}
+	flushShareMeter()
+	if !flag.Load() {
+		t.Fatal("deleting last friend account did not block open connection")
+	}
+}
+
+func TestSharePreloadEnforcesQuotaImmediatelyAfterRestart(t *testing.T) {
+	useShareAccounts(t, shareAccount{ID: "f1", Username: "amy", Password: "pw", Enabled: true, QuotaBytes: 4000})
+	if err := updateShareUsage(func(u map[string]shareUsage) {
+		u["f1"] = shareUsage{Used: 3500}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate process restart: clear in-memory meter and preload from disk.
+	shareMeter.Lock()
+	shareMeter.pending, shareMeter.used, shareMeter.usedLoaded, shareMeter.quotas, shareMeter.blocked = nil, nil, nil, nil, nil
+	shareMeter.Unlock()
+
+	preloadShareMeter()
+	shareAdd("f1", 600)
+	if !shareBlockFlag("f1").Load() {
+		t.Fatal("preloaded quota + 600 bytes did not immediately block account")
+	}
+}
+
+func TestShareSecurityHeadersAndPerIPRateLimiting(t *testing.T) {
+	useShareAccounts(t, shareAccount{ID: "f1", Name: "Amy", Username: "amy", Password: "pw", Enabled: true})
+	h := lanRotateHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
+
+	// Security headers on /share and /share/api
+	for _, p := range []string{"/share", "/share/", "/share/api"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "http://192.168.1.5:7578"+p, nil)
+		req.RemoteAddr = "192.168.1.50:12345"
+		if p == "/share/api" {
+			req.SetBasicAuth("amy", "pw")
+		}
+		h.ServeHTTP(rec, req)
+		if rec.Header().Get("X-Frame-Options") != "DENY" ||
+			rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+			rec.Header().Get("Referrer-Policy") != "no-referrer" ||
+			rec.Header().Get("Content-Security-Policy") == "" {
+			t.Fatalf("%s missing security headers: %+v", p, rec.Header())
+		}
+	}
+
+	// Exhaust per-IP auth failure budget on attacker IP.
+	for i := 0; i < authRateLimitMax; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "http://192.168.1.5:7578/share/api", nil)
+		req.RemoteAddr = "192.168.1.99:4444"
+		req.SetBasicAuth("amy", "wrong")
+		h.ServeHTTP(rec, req)
+		if rec.Code != 401 {
+			t.Fatalf("attempt %d: code=%d want 401", i+1, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "http://192.168.1.5:7578/share/api", nil)
+	req.RemoteAddr = "192.168.1.99:4445"
+	req.SetBasicAuth("amy", "pw")
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate-limited IP got %d, want 429", rec.Code)
+	}
+
+	// Another IP is unaffected.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "http://192.168.1.5:7578/share/api", nil)
+	req.RemoteAddr = "192.168.1.100:4446"
+	req.SetBasicAuth("amy", "pw")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("clean IP got %d, want 200", rec.Code)
 	}
 }

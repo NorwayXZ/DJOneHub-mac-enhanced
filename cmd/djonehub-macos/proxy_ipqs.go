@@ -20,11 +20,12 @@ import (
 // monthly quota, so only new IPs, the current IP once a day and a short
 // history backfill are looked up. Lookups go over the default route.
 const (
-	ipqsAPIBase      = "https://ipqualityscore.com/api/json/"
 	ipqsRefreshAge   = 24 * time.Hour
 	ipqsBackfillMax  = 10
 	ipqsSettingsFile = "ipqs.json"
 )
+
+var ipqsAPIBase = "https://ipqualityscore.com/api/json/"
 
 type ipqsSettings struct {
 	APIKey string `json:"api_key"`
@@ -83,14 +84,10 @@ func (s *ipqsStore) setAPIKey(key string) error {
 	if s.path == "" {
 		return errors.New("无法确定设置保存位置")
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return err
-	}
 	b, _ := json.Marshal(ipqsSettings{APIKey: key})
-	if err := os.WriteFile(s.path, b, 0600); err != nil {
+	if err := writeFileAtomic(s.path, b, 0600); err != nil {
 		return err
 	}
-	_ = os.Chmod(s.path, 0600)
 	s.key = key
 	if info, err := os.Stat(s.path); err == nil {
 		s.modTime = info.ModTime()
@@ -217,18 +214,29 @@ func (a *app) ipqsAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := strings.TrimSpace(body.APIKey)
+	var verified *ipqsAccount
 	if key != "" {
-		if _, err := ipqsAccountInfo(r.Context(), key); err != nil {
+		acc, err := ipqsAccountInfo(r.Context(), key)
+		if err != nil {
 			writeError(w, 400, "API Key 无效或无法验证："+err.Error())
 			return
 		}
+		verified = &acc
 	}
 	if err := ipqs.setAPIKey(key); err != nil {
 		writeError(w, 500, "保存失败："+err.Error())
 		return
 	}
+	ipqsBackoff.reset()
 	if key != "" {
 		go a.proxy.fillFraudScores(context.WithoutCancel(r.Context()))
 	}
-	writeJSON(w, 200, ipqsView(r.Context(), key))
+	view := ipqsSettingsView{Configured: key != ""}
+	if key != "" {
+		view.KeyHint = ipqsKeyHint(key)
+		if verified != nil {
+			view.Credits, view.Usage = &verified.Credits, &verified.Usage
+		}
+	}
+	writeJSON(w, 200, view)
 }

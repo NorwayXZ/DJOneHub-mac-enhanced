@@ -44,7 +44,7 @@ func saveDesktopSettings(s desktopSettings) error {
 	path := desktopSettingsPath()
 	return withSharedFileLock(path, func() error {
 		b, _ := json.MarshalIndent(s, "", "  ")
-		return os.WriteFile(path, b, 0644)
+		return writeFileAtomic(path, b, 0600)
 	})
 }
 

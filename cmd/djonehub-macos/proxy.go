@@ -38,6 +38,17 @@ const (
 
 var workerProxyAddress string
 
+// invalidateProxyNetCachesFn is registered by platform code (e.g. proxy_darwin.go)
+// to flush cached interface/route discovery immediately on dial errors or wake.
+var invalidateProxyNetCachesFn func()
+
+func invalidateProxyNetCaches() {
+	if fn := invalidateProxyNetCachesFn; fn != nil {
+		fn()
+	}
+	invalidateCellularDNSMetaCache()
+}
+
 func proxyListenAddress() string {
 	if workerProxyAddress != "" {
 		return workerProxyAddress
@@ -81,6 +92,20 @@ type proxyState struct {
 	Uploaded    uint64 `json:"uploaded"`
 	Downloaded  uint64 `json:"downloaded"`
 }
+const (
+	maxLocalClients        = 256
+	maxExternalClients     = 128
+	maxClientsPerRemoteIP  = 32
+	localHandshakeTimeout  = 15 * time.Second
+	remoteHandshakeTimeout = 5 * time.Second
+)
+
+var (
+	proxyIdleTimeout = 2 * time.Minute
+	proxyIdlePoll    = 30 * time.Second
+	boundProxyDialFn = boundProxyDial
+)
+
 type cellularProxy struct {
 	lifecycle       context.Context
 	historyLoaded   bool
@@ -92,6 +117,9 @@ type cellularProxy struct {
 	shareListener   net.Listener // friend share port, while any friend account is on
 	startedAt       time.Time
 	clients         map[net.Conn]bool
+	localClients    int
+	externalClients int
+	remoteIPCounts  map[string]int
 	state           proxyState
 	cancel          context.CancelFunc
 	lastReconnect   time.Time
@@ -170,6 +198,9 @@ func (p *cellularProxy) start() error {
 	p.startedAt = time.Now()
 	p.cancel = cancel
 	p.clients = make(map[net.Conn]bool)
+	p.localClients = 0
+	p.externalClients = 0
+	p.remoteIPCounts = make(map[string]int)
 	go p.monitor(ctx, iface)
 	go p.followLANShare(ctx, iface)
 	p.state.Interface = iface
@@ -191,7 +222,21 @@ func socksLogin(c net.Conn, friendsOnly bool) (*shareAccount, bool) {
 	return account, true
 }
 
+func remoteIPKey(c net.Conn) string {
+	if c == nil {
+		return ""
+	}
+	if addr, ok := c.RemoteAddr().(*net.TCPAddr); ok && addr.IP != nil {
+		return addr.IP.String()
+	}
+	return ""
+}
+
 func readSOCKSLogin(c net.Conn, friendsOnly bool) (*shareAccount, bool) {
+	remoteIP := remoteIPKey(c)
+	if !socksAuthLimiter.allow(remoteIP, time.Now()) {
+		return nil, false
+	}
 	h := make([]byte, 2)
 	if _, err := io.ReadFull(c, h); err != nil || h[0] != 1 {
 		return nil, false
@@ -209,6 +254,7 @@ func readSOCKSLogin(c net.Conn, friendsOnly bool) (*shareAccount, bool) {
 		return nil, false
 	}
 	if a, ok := shareLogin(string(user), string(pass)); ok {
+		socksAuthLimiter.recordSuccess(remoteIP)
 		if allowed, why := shareAllowed(a, scopedModuleID, time.Now()); !allowed {
 			log.Printf("share: %s refused: %s", a.Username, why)
 			return nil, false
@@ -216,13 +262,69 @@ func readSOCKSLogin(c net.Conn, friendsOnly bool) (*shareAccount, bool) {
 		return &a, true
 	}
 	if !friendsOnly && lanShare.get().checkLogin(string(user), string(pass)) {
+		socksAuthLimiter.recordSuccess(remoteIP)
 		return nil, true
 	}
+	socksAuthLimiter.recordFailure(remoteIP, time.Now())
 	return nil, false
 }
 
 func (p *cellularProxy) accept(ctx context.Context, l net.Listener, iface string) {
 	p.acceptOn(ctx, l, iface, false)
+}
+
+func (p *cellularProxy) acceptClientLocked(c net.Conn, share bool) (external bool, remoteIP string, ok bool) {
+	if p.clients == nil {
+		p.clients = make(map[net.Conn]bool)
+	}
+	external = share || isLANClient(c)
+	remoteIP = remoteIPKey(c)
+	if !external {
+		if p.localClients >= maxLocalClients {
+			return false, "", false
+		}
+		p.localClients++
+		p.clients[c] = true
+		return false, remoteIP, true
+	}
+	if p.externalClients >= maxExternalClients {
+		return true, remoteIP, false
+	}
+	if remoteIP != "" {
+		if p.remoteIPCounts == nil {
+			p.remoteIPCounts = make(map[string]int)
+		}
+		if p.remoteIPCounts[remoteIP] >= maxClientsPerRemoteIP {
+			return true, remoteIP, false
+		}
+		p.remoteIPCounts[remoteIP]++
+	}
+	p.externalClients++
+	p.clients[c] = true
+	return true, remoteIP, true
+}
+
+func (p *cellularProxy) releaseClientLocked(c net.Conn, external bool, remoteIP string) {
+	if !p.clients[c] {
+		return
+	}
+	delete(p.clients, c)
+	if !external {
+		if p.localClients > 0 {
+			p.localClients--
+		}
+		return
+	}
+	if p.externalClients > 0 {
+		p.externalClients--
+	}
+	if remoteIP != "" && p.remoteIPCounts != nil {
+		if p.remoteIPCounts[remoteIP] <= 1 {
+			delete(p.remoteIPCounts, remoteIP)
+		} else {
+			p.remoteIPCounts[remoteIP]--
+		}
+	}
 }
 
 func (p *cellularProxy) acceptOn(ctx context.Context, l net.Listener, iface string, share bool) {
@@ -236,17 +338,26 @@ func (p *cellularProxy) acceptOn(ctx context.Context, l net.Listener, iface stri
 		if share {
 			current = p.shareListener
 		}
-		if current != l || len(p.clients) >= 256 {
+		if current != l {
 			p.mu.Unlock()
 			c.Close()
 			continue
 		}
-		p.clients[c] = true
+		external, remoteIP, admitted := p.acceptClientLocked(c, share)
 		p.mu.Unlock()
-		go func() {
-			defer func() { c.Close(); p.mu.Lock(); delete(p.clients, c); p.mu.Unlock() }()
+		if !admitted {
+			c.Close()
+			continue
+		}
+		go func(c net.Conn, external bool, remoteIP string) {
+			defer func() {
+				c.Close()
+				p.mu.Lock()
+				p.releaseClientLocked(c, external, remoteIP)
+				p.mu.Unlock()
+			}()
 			p.handleConn(ctx, c, iface, cellularDial, share)
-		}()
+		}(c, external, remoteIP)
 	}
 }
 
@@ -275,9 +386,12 @@ func (p *cellularProxy) followLANShare(ctx context.Context, iface string) {
 			// Fall back to loopback so local clients keep working.
 			log.Printf("proxy: listen on %s failed: %v", want, err)
 			if l, err = net.Listen("tcp4", proxyListenAddress()); err != nil {
+				log.Printf("proxy: fallback listen on %s failed: %v", proxyListenAddress(), err)
+				p.state.Error = "代理端口重新监听失败：" + friendlyProxyError(err)
 				p.listener = nil
+				p.stopLocked()
 				p.mu.Unlock()
-				continue
+				return
 			}
 		}
 		p.listener = l
@@ -341,7 +455,11 @@ func (p *cellularProxy) handleWithDial(ctx context.Context, c net.Conn, iface st
 // handleConn serves one SOCKS5 client. On the share port (share) every client
 // must log in with a friend account, wherever it connects from.
 func (p *cellularProxy) handleConn(ctx context.Context, c net.Conn, iface string, dial func(context.Context, string, string) (net.Conn, error), share bool) {
-	c.SetDeadline(time.Now().Add(15 * time.Second))
+	handshakeTimeout := localHandshakeTimeout
+	if share || isLANClient(c) {
+		handshakeTimeout = remoteHandshakeTimeout
+	}
+	c.SetDeadline(time.Now().Add(handshakeTimeout))
 	h := make([]byte, 2)
 	if _, err := io.ReadFull(c, h); err != nil || h[0] != 5 || h[1] == 0 {
 		return
@@ -374,6 +492,7 @@ func (p *cellularProxy) handleConn(ctx context.Context, c net.Conn, iface string
 	}
 	if friend != nil {
 		// Friend traffic counts against the friend's quota from here on.
+		shareRegisterAccount(*friend)
 		startShareMeter(scopedModuleID)
 		c = &meteredConn{Conn: c, id: friend.ID, blocked: shareBlockFlag(friend.ID)}
 	}
@@ -428,35 +547,60 @@ func (p *cellularProxy) handleConn(ctx context.Context, c net.Conn, iface string
 	defer upstream.Close()
 	socksReply(c, 0)
 	c.SetDeadline(time.Time{})
-	// Both directions expire on inactivity. Stop cancels pending dials and closes clients.
+	// Expire only when BOTH directions have been idle for proxyIdleTimeout,
+	// so long unidirectional downloads or server-pushed streams are not killed.
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		relayProxy(upstream, c, &p.uploaded)
+		err := relayProxy(upstream, c, &p.uploaded, &lastActivity)
+		if err != nil && !errors.Is(err, io.EOF) {
+			// Abnormal error (such as errShareBlocked or peer reset): tear down immediately.
+			upstream.Close()
+			c.Close()
+			return
+		}
 		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 			cw.CloseWrite()
 		}
 	}()
-	relayProxy(c, upstream, &p.downloaded)
+	_ = relayProxy(c, upstream, &p.downloaded, &lastActivity)
 	c.Close()
 	upstream.Close()
 	<-done
 }
-func relayProxy(dst, src net.Conn, counter *atomic.Uint64) {
+func relayProxy(dst, src net.Conn, counter *atomic.Uint64, lastActivity *atomic.Int64) error {
 	b := make([]byte, 32*1024)
 	for {
-		src.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		poll := proxyIdlePoll
+		if proxyIdleTimeout < poll {
+			poll = proxyIdleTimeout
+		}
+		src.SetReadDeadline(time.Now().Add(poll))
 		n, err := src.Read(b)
 		if n > 0 {
+			lastActivity.Store(time.Now().UnixNano())
 			dst.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			w, e := dst.Write(b[:n])
 			counter.Add(uint64(w))
-			if e != nil || w != n {
-				return
+			if w > 0 {
+				lastActivity.Store(time.Now().UnixNano())
+			}
+			if e != nil {
+				return e
+			}
+			if w != n {
+				return io.ErrShortWrite
 			}
 		}
 		if err != nil {
-			return
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if time.Since(time.Unix(0, lastActivity.Load())) < proxyIdleTimeout {
+					continue
+				}
+			}
+			return err
 		}
 	}
 }
@@ -477,7 +621,7 @@ func cellularDial(ctx context.Context, iface, address string) (net.Conn, error) 
 	withIPv6 := cellularHasIPv6(iface)
 	var v4, v6 []string
 	for _, ip := range ips {
-		if ip.To4() != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+		if isPublicIPv4(ip) {
 			v4 = append(v4, net.JoinHostPort(ip.String(), port))
 		} else if withIPv6 && isPublicIPv6(ip) {
 			v6 = append(v6, net.JoinHostPort(ip.String(), port))
@@ -490,6 +634,22 @@ func cellularDial(ctx context.Context, iface, address string) (net.Conn, error) 
 		return nil, errors.New("only public destinations are supported")
 	}
 	return dialCellularFamilies(ctx, iface, v4, v6)
+}
+
+// isPublicIPv4 rejects private, loopback, link-local, multicast, 0.0.0.0/8,
+// and RFC 6598 CGNAT (100.64.0.0/10) destinations.
+func isPublicIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	if v4[0] == 0 {
+		return false
+	}
+	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return false
+	}
+	return true
 }
 
 // cellularDialIPv6 connects over IPv6 only, for IPv6 exit detection.
@@ -596,11 +756,17 @@ func dialCellularFamilies(ctx context.Context, iface string, v4, v6 []string) (n
 					noteCellularFamilyWin(r.ipv6, ipv4Failed)
 				}
 				cancel()
-				// The other attempt may still connect; close it when it does.
-				for ; pending > 0; pending-- {
-					if other := <-results; other.conn != nil {
-						other.conn.Close()
-					}
+				// Do not block returning the winning connection waiting for the
+				// losing attempt; drain and close it asynchronously.
+				if pending > 0 {
+					rem := pending
+					go func() {
+						for i := 0; i < rem; i++ {
+							if other := <-results; other.conn != nil {
+								other.conn.Close()
+							}
+						}
+					}()
 				}
 				return r.conn, nil
 			}
@@ -608,7 +774,7 @@ func dialCellularFamilies(ctx context.Context, iface string, v4, v6 []string) (n
 			if !r.ipv6 {
 				ipv4Failed = true
 			}
-			if !started {
+			if !started && ctx.Err() == nil {
 				started, pending = true, pending+1
 				startSecond()
 			}
@@ -620,7 +786,10 @@ func dialCellularFamilies(ctx context.Context, iface string, v4, v6 []string) (n
 func dialCellularList(ctx context.Context, iface string, addresses []string) (net.Conn, error) {
 	err := errors.New("no address to connect to")
 	for _, address := range addresses {
-		c, e := boundProxyDial(ctx, iface, address)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		c, e := boundProxyDialFn(ctx, iface, address)
 		if e == nil {
 			return c, nil
 		}
@@ -888,7 +1057,10 @@ func (a *app) reconnectProxy(iface string, mode reconnectMode) {
 			continue
 		}
 		if mode.name == "clean" {
-			p.recordExit(ctx, current, ip, source)
+			// Record history synchronously before cleanVerdict, and do not
+			// spawn background fillFraudScores while cleanVerdict is scoring ip
+			// (avoids racing history updates and double-billing IPQS).
+			p.recordExitWithFraud(ctx, current, ip, source, false)
 			label, clean, err := p.cleanVerdict(ctx, ip)
 			if err == nil && !clean && more {
 				progress(attempt, fmt.Sprintf("第 %d/%d 次：%s 欺诈值 %s，超过上限，继续换", attempt, mode.maxAttempts, ip, label), "")
@@ -903,6 +1075,7 @@ func (a *app) reconnectProxy(iface string, mode reconnectMode) {
 			case !clean:
 				phase, note = "clean_failed", fmt.Sprintf("试了 %d 次没换到干净 IP，保留 %s（%s）", attempt, ip, label)
 			}
+			go p.fillFraudScores(context.WithoutCancel(ctx))
 			progress(attempt, note, "")
 			finish(phase, attempt, nil)
 			return
@@ -937,13 +1110,26 @@ func (a *app) cycleRadio(parent context.Context, ipSource string) (iface, ip, so
 	case <-ctx.Done():
 	case <-time.After(radioOffDuration):
 	}
-	response, onErr := a.runATCommand("AT+CFUN=1", 10*time.Second)
-	if onErr == nil {
-		onErr = validateCallATResponse(response)
+	// Always retry turning the radio back on so it never remains stuck off.
+	var onErr error
+	for try := 0; try < 3; try++ {
+		if try > 0 {
+			time.Sleep(time.Duration(try) * time.Second)
+		}
+		response, onErr = a.runATCommand("AT+CFUN=1", 10*time.Second)
+		if onErr == nil {
+			onErr = validateCallATResponse(response)
+		}
+		if onErr == nil {
+			break
+		}
+		log.Printf("cellular reconnect: AT+CFUN=1 attempt %d/3 failed: %v", try+1, onErr)
 	}
 	if onErr != nil {
 		return "", "", "", onErr
 	}
+	invalidateProxyNetCaches()
+	clearCellularDNSCache()
 	var last error
 	for {
 		select {
@@ -996,6 +1182,10 @@ func (p *cellularProxy) monitor(ctx context.Context, iface string) {
 
 // Geolocation is approximate carrier egress metadata, never device GPS.
 func (p *cellularProxy) recordExit(ctx context.Context, iface, ip, source string) {
+	p.recordExitWithFraud(ctx, iface, ip, source, true)
+}
+
+func (p *cellularProxy) recordExitWithFraud(ctx context.Context, iface, ip, source string, fillFraud bool) {
 	p.mu.Lock()
 	p.state.Error = ""
 	p.state.PublicIP = ip
@@ -1009,11 +1199,17 @@ func (p *cellularProxy) recordExit(ctx context.Context, iface, ip, source string
 	p.state.Location = ""
 	p.state.ISP = ""
 	p.state.LocationError = ""
+	// Record the new IP visit synchronously before spawning fraud lookups so
+	// cleanVerdict and fillFraudScores always find the visit in p.state.History.
+	p.recordHistoryLocked()
 	p.mu.Unlock()
+	p.applyCachedFraudScores(ip)
 	// The IP is final now; the slower (foreign) geolocation lookup fills in
 	// afterwards so callers and the App are not held up by it.
 	go p.refreshExitIPv6(context.WithoutCancel(ctx), iface, ip)
-	go p.fillFraudScores(context.WithoutCancel(ctx))
+	if fillFraud {
+		go p.fillFraudScores(context.WithoutCancel(ctx))
+	}
 	go func() {
 		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()

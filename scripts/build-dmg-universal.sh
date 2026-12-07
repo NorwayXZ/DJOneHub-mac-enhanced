@@ -2,7 +2,23 @@
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-VERSION=${1:-v1.2.10}
+NOTIFIER_SRC="${ROOT_DIR}/macos/DJOneHubNotifier"
+GO_VERSION=$(sed -n 's/^const appVersion = "\(.*\)"$/\1/p' "${ROOT_DIR}/cmd/djonehub-macos/main.go" | head -n 1)
+PLIST_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${NOTIFIER_SRC}/Info.plist" 2>/dev/null || true)
+VERSION=${1:-"v${GO_VERSION}"}
+VERSION_CLEAN=${VERSION#v}
+if [ -z "${GO_VERSION}" ] || [ -z "${PLIST_VERSION}" ]; then
+  echo "Failed to read appVersion from main.go or CFBundleShortVersionString from Info.plist." >&2
+  exit 1
+fi
+if [ "${GO_VERSION}" != "${PLIST_VERSION}" ]; then
+  echo "Version mismatch: main.go (${GO_VERSION}) != Info.plist (${PLIST_VERSION})." >&2
+  exit 1
+fi
+if [ "${VERSION_CLEAN}" != "${GO_VERSION}" ]; then
+  echo "Version mismatch: requested ${VERSION} != source version v${GO_VERSION}." >&2
+  exit 1
+fi
 DMG_NAME="DJOneHub-macOS-universal-${VERSION}.dmg"
 # PARTS holds the runtime and notifier the in-app updater ships; STAGE is what
 # the DMG window shows: DJOneHub.app (runtime embedded) beside /Applications.
@@ -10,7 +26,6 @@ PARTS="${ROOT_DIR}/dist/app-parts-universal"
 STAGE="${ROOT_DIR}/dist/dmg-stage-universal"
 DMG="${ROOT_DIR}/dist/${DMG_NAME}"
 CHECKSUM="${DMG}.sha256"
-NOTIFIER_SRC="${ROOT_DIR}/macos/DJOneHubNotifier"
 BUILD_ROOT="${TMPDIR:-/tmp}/djonehub-macos-package-universal"
 
 echo "==> 1/4 构建通用主程序（arm64 + x86_64）"
@@ -73,7 +88,7 @@ done
 # across updates; an ad-hoc signature looks like a new app on every build.
 # DJONEHUB_SIGN_ID overrides; otherwise use "Local Code Sign" when present.
 SIGN_ID="${DJONEHUB_SIGN_ID:-}"
-if [[ -z "${SIGN_ID}" ]]; then
+if [ -z "${SIGN_ID}" ]; then
   if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Local Code Sign"'; then
     SIGN_ID="Local Code Sign"
   else
@@ -86,6 +101,10 @@ echo "==> 3/4 组装安装目录"
 rm -rf "${PARTS}" "${STAGE}"
 mkdir -p "${PARTS}/DJOneHubNotifier.app/Contents/MacOS" "${PARTS}/DJOneHubNotifier.app/Contents/Resources"
 ditto --norsrc --noextattr --noqtn --noacl "${ROOT_DIR}/dist/release/DJOneHub-macOS-universal-${VERSION}" "${PARTS}/djonehub"
+codesign --force --sign "${SIGN_ID}" "${PARTS}/djonehub/lib/libusb-1.0.0.dylib"
+codesign --force --sign "${SIGN_ID}" "${PARTS}/djonehub/bin/djonehub-macos"
+codesign --verify --strict "${PARTS}/djonehub/lib/libusb-1.0.0.dylib"
+codesign --verify --strict "${PARTS}/djonehub/bin/djonehub-macos"
 cp "${BUILD_ROOT}/DJOneHubNotifier-universal" "${PARTS}/DJOneHubNotifier.app/Contents/MacOS/DJOneHubNotifier"
 cp "${NOTIFIER_SRC}/Info.plist" "${PARTS}/DJOneHubNotifier.app/Contents/Info.plist"
 cp "${NOTIFIER_SRC}/Resources/AppIcon.icns" "${PARTS}/DJOneHubNotifier.app/Contents/Resources/AppIcon.icns"

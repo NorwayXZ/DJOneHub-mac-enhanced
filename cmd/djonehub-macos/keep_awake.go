@@ -10,10 +10,10 @@ func logKeepAwake(on bool) {
 	}
 }
 
-// wantsAwake: the user wants this proxy up (auto-start), or it is running.
+// wantsAwake: keep the computer awake only while the proxy listener is active
+// (do not block sleep when the cellular module is unplugged or disconnected).
 func (p *cellularProxy) wantsAwake() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.loadAutoStartLocked()
-	return p.state.AutoStart || p.listener != nil
+	return p.listener != nil
 }

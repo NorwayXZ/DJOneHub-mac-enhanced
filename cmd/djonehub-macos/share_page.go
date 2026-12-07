@@ -45,7 +45,7 @@ func shareSettingsAPI(w http.ResponseWriter, r *http.Request) {
 		path := sharePath(shareSettingsFile)
 		if err := withSharedFileLock(path, func() error {
 			b, _ := json.MarshalIndent(body, "", "  ")
-			return os.WriteFile(path, b, 0600)
+			return writeFileAtomic(path, b, 0600)
 		}); err != nil {
 			writeError(w, 500, err.Error())
 			return
@@ -107,10 +107,17 @@ type sharePageView struct {
 // sharePageHandler serves the friend page and, with the friend's login,
 // their usage.
 func sharePageHandler(w http.ResponseWriter, r *http.Request) {
+	setShareSecurityHeaders(w)
 	if r.URL.Path != "/share/api" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write(sharePageHTML)
+		return
+	}
+	clientIP := httpClientIP(r)
+	if !lanHTTPAuthLimiter.allow(clientIP, time.Now()) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
 		return
 	}
 	user, pass, ok := r.BasicAuth()
@@ -119,11 +126,12 @@ func sharePageHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	a, ok := shareLogin(user, pass)
 	if !ok {
-		// Slow down guessing.
-		time.Sleep(600 * time.Millisecond)
+		lanHTTPAuthLimiter.recordFailure(clientIP, time.Now())
+		w.Header().Set("Cache-Control", "no-store")
 		writeError(w, 401, "用户名或密码不对")
 		return
 	}
+	lanHTTPAuthLimiter.recordSuccess(clientIP)
 	now := time.Now()
 	var view *shareAccountView
 	for _, v := range shareViews(now) {

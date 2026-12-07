@@ -66,7 +66,7 @@ func saveNetworkLossLocked() {
 		return
 	}
 	if data, err := json.Marshal(networkLossOf); err == nil {
-		_ = os.WriteFile(path, data, 0o600)
+		_ = writeFileAtomic(path, data, 0o600)
 	}
 }
 

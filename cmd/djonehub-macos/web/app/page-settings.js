@@ -300,13 +300,14 @@
     let current = "", release = null, message = "", busy = false, upd = null, poll = null;
     function draw() {
       const asset = release && (release.assets || []).find((a) => /Windows.*(Setup|amd64).*\.exe$/i.test(a.name)) || release && (release.assets || []).find((a) => /Windows-amd64.*\.zip$/i.test(a.name));
+      const dlURL = asset && /^https?:\/\//i.test(String(asset.browser_download_url || "")) ? asset.browser_download_url : "";
       const newer = release && current && release.tag_name.replace(/^v/, "") !== current;
       const working = upd && (upd.state === "downloading" || upd.state === "installing");
       host.innerHTML = `<div class="page" style="padding:28px;gap:18px;max-width:900px;min-height:100vh">
         <div class="row"><span style="font:700 22px var(--round)">${icon("download", "accent")} 软件更新</span><span class="grow"></span><span class="small mono muted">${esc(current)}</span></div>
         <div class="muted">更新源：${REPO}</div>
         <div class="sel">${esc(message)}</div>
-        <div class="row" style="gap:8px"><button class="btn" data-a="check" ${busy || working ? "disabled" : ""}>检查更新</button>${newer && asset && /Setup/i.test(asset.name) ? `<button class="btn primary" data-a="install" ${working ? "disabled" : ""}>${icon("download")}下载并安装 ${esc(release.tag_name)}</button>` : newer && asset ? `<a class="btn primary" href="${esc(asset.browser_download_url)}" target="_blank">${icon("download")}下载 ${esc(asset.name)}</a>` : ""}${busy || working ? '<div class="spinner"></div>' : ""}</div>
+        <div class="row" style="gap:8px"><button class="btn" data-a="check" ${busy || working ? "disabled" : ""}>检查更新</button>${newer && asset && /Setup/i.test(asset.name) ? `<button class="btn primary" data-a="install" ${working ? "disabled" : ""}>${icon("download")}下载并安装 ${esc(release.tag_name)}</button>` : newer && asset && dlURL ? `<a class="btn primary" href="${esc(dlURL)}" target="_blank" rel="noopener noreferrer">${icon("download")}下载 ${esc(asset.name)}</a>` : ""}${busy || working ? '<div class="spinner"></div>' : ""}</div>
         ${upd && upd.state === "downloading" ? `<div class="col" style="gap:6px;max-width:420px"><div class="small">正在下载 ${esc(upd.tag)}… ${Math.round((upd.progress || 0) * 100)}%</div><div style="height:6px;border-radius:3px;background:var(--line)"><div style="height:6px;border-radius:3px;background:var(--accent);width:${Math.round((upd.progress || 0) * 100)}%"></div></div></div>` : ""}
         ${upd && upd.state === "installing" ? '<div class="small strong">安装包校验通过，正在安装。窗口会关闭，安装完成后自动重新打开（约半分钟），代理会短暂中断。</div>' : ""}
         ${upd && upd.state === "failed" ? `<div class="small red">更新失败：${esc(upd.error || "")}</div>` : ""}

@@ -136,7 +136,7 @@ func TestLANShortRotateLink(t *testing.T) {
 		w.WriteHeader(204)
 	}))
 	key := lanShare.get().rotateKey()
-	if len(key) != 10 {
+	if len(key) != 32 {
 		t.Fatal(key)
 	}
 	for _, tt := range []struct {

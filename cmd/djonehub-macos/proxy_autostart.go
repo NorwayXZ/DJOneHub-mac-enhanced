@@ -15,7 +15,25 @@ import (
 // it back once the module serves traffic again. Only the explicit stop action
 // clears it.
 
-const proxyAutoStartInterval = time.Second
+const (
+	proxyAutoStartInterval = time.Second
+	sleepDetectInterval    = 15 * time.Second
+	sleepJumpThreshold     = 45 * time.Second
+)
+
+// detectSleepJump reports whether wall-clock time jumped far ahead since the
+// previous periodic tick (indicating the computer just woke from sleep).
+func detectSleepJump(lastMono, lastWall, now time.Time, threshold time.Duration) bool {
+	wallDelta := now.Round(0).Sub(lastWall.Round(0))
+	if wallDelta <= threshold {
+		return false
+	}
+	monoDelta := now.Sub(lastMono)
+	// On macOS mach_absolute_time pauses during sleep so wallDelta >> monoDelta;
+	// even if a sleep state kept monotonic ticking while pausing timers, a wall
+	// jump well beyond the tick interval still signals wake.
+	return wallDelta-monoDelta > threshold/2 || wallDelta > threshold
+}
 
 type proxyAutoStartFile struct {
 	Enabled bool `json:"enabled"`
@@ -58,11 +76,7 @@ func (p *cellularProxy) setAutoStart(enabled bool) {
 		return
 	}
 	b, _ := json.Marshal(proxyAutoStartFile{Enabled: enabled})
-	err := os.MkdirAll(filepath.Dir(path), 0700)
-	if err == nil {
-		err = os.WriteFile(path, b, 0600)
-	}
-	if err != nil {
+	if err := writeFileAtomic(path, b, 0600); err != nil {
 		log.Printf("cellular proxy auto-start preference not saved: %v", err)
 	}
 }
@@ -79,6 +93,10 @@ func (a *app) runProxyAutoStart(ctx context.Context) {
 	defer ticker.Stop()
 	watch := time.NewTicker(proxyExitWatchInterval)
 	defer watch.Stop()
+	sleepCheck := time.NewTicker(sleepDetectInterval)
+	defer sleepCheck.Stop()
+	lastMono := time.Now()
+	lastWall := lastMono.Round(0)
 	var lastRetry time.Time
 	go a.proxy.fillFraudScores(ctx)
 	defer setKeepAwake(false)
@@ -86,6 +104,22 @@ func (a *app) runProxyAutoStart(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sleepCheck.C:
+			now := time.Now()
+			jumped := detectSleepJump(lastMono, lastWall, now, sleepJumpThreshold)
+			wallDelta := now.Round(0).Sub(lastWall)
+			lastMono = now
+			lastWall = now.Round(0)
+			if jumped {
+				log.Printf("system wake detected (wall clock jumped %s), refreshing cellular exit", wallDelta.Round(time.Second))
+				invalidateProxyNetCaches()
+				clearCellularDNSCache()
+				a.autoStartProxyOnce(ctx)
+				if a.proxy.snapshot().Running {
+					lastRetry = now
+					a.watchProxyExitOnce(ctx)
+				}
+			}
 		case <-ticker.C:
 			a.autoStartProxyOnce(ctx)
 			setKeepAwake(!a.demo && a.proxy.wantsAwake())
