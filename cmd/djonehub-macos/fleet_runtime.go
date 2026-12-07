@@ -23,6 +23,10 @@ import (
 	"github.com/iniwex5/vohive/pkg/smscodec"
 )
 
+type fleetContextRequester interface {
+	RequestContext(ctx context.Context, method, path string, body []byte) (int, []byte, error)
+}
+
 type fleetChild struct {
 	cmd    *exec.Cmd
 	socket string
@@ -32,6 +36,25 @@ type fleetChild struct {
 	// such a worker is unreachable and counts as dead so it gets restarted.
 	started    time.Time
 	socketSeen atomic.Bool
+
+	clientOnce sync.Once
+	transport  *http.Transport
+	client     *http.Client
+}
+
+func (w *fleetChild) httpClient() *http.Client {
+	w.clientOnce.Do(func() {
+		w.transport = &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", w.socket)
+			},
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     60 * time.Second,
+		}
+		w.client = &http.Client{Transport: w.transport}
+	})
+	return w.client
 }
 
 func (w *fleetChild) exited() bool {
@@ -53,20 +76,24 @@ func (w *fleetChild) Alive() bool {
 	}
 	return !w.socketSeen.Load() && time.Since(w.started) < 30*time.Second
 }
+
 func (w *fleetChild) Request(method, path string, body []byte) (int, []byte, error) {
+	return w.RequestContext(context.Background(), method, path, body)
+}
+
+func (w *fleetChild) RequestContext(parent context.Context, method, path string, body []byte) (int, []byte, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
 	timeout := fleetRequestTimeout(method, path)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", w.socket)
-	}}
-	defer transport.CloseIdleConnections()
 	request, err := http.NewRequestWithContext(ctx, method, "http://127.0.0.1:7575"+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
 	request.Header.Set("Content-Type", "application/json")
-	response, err := (&http.Client{Transport: transport}).Do(request)
+	response, err := w.httpClient().Do(request)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -74,6 +101,7 @@ func (w *fleetChild) Request(method, path string, body []byte) (int, []byte, err
 	b, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	return response.StatusCode, b, err
 }
+
 func (w *fleetChild) Stop() {
 	w.once.Do(func() {
 		if !w.exited() {
@@ -88,6 +116,9 @@ func (w *fleetChild) Stop() {
 		case <-time.After(20 * time.Second):
 			_ = w.cmd.Process.Kill()
 			<-w.done
+		}
+		if w.transport != nil {
+			w.transport.CloseIdleConnections()
 		}
 		_ = os.Remove(w.socket)
 	})
@@ -159,6 +190,7 @@ func serveModuleWorker(socket string) error {
 	defer cancel()
 	a.proxy.lifecycle = ctx
 	defer a.proxy.stop()
+	defer a.closeCurrentUSBAT()
 	parent, _ := strconv.Atoi(os.Getenv("DJONEHUB_SUPERVISOR_PID"))
 	if parent <= 1 || os.Getppid() != parent {
 		return errors.New("worker must be started by supervisor")
@@ -182,7 +214,11 @@ func serveModuleWorker(socket string) error {
 	go a.startSMSPoller(ctx)
 	go a.runSIMKeepAlive(ctx)
 	go a.startCallPoller(ctx)
+	go a.startGPSPoller(ctx)
+	go a.syncGPSState()
 	go a.startSignalRecovery(ctx)
+	go a.resumePendingESIMSwitchRecovery(ctx)
+	go a.resumePendingModuleSetup(ctx)
 	go a.runProxyAutoStart(ctx)
 	go a.runUsageLedger(ctx)
 	// Each module resets its LTE band lock when its SIM changes.
@@ -252,10 +288,12 @@ func serveFleetSupervisor(listen string) error {
 	ctx, cancel := shutdownContext()
 	defer cancel()
 	c.reconcile()
+	go runLogRotation(ctx)
 	go runTelegramBot(ctx, fleetBot{c})
 	go func() {
-		// Listing USB devices takes about 15 ms, so a replugged or rebooted
-		// module is picked up within a second.
+		// Direct IOKit + net.Interfaces inventory takes <1 ms with no subprocesses,
+		// so a replugged or rebooted module is picked up within a second (and
+		// immediately when an async IMEI probe finishes via reconcileWake).
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -264,10 +302,14 @@ func serveFleetSupervisor(listen string) error {
 				return
 			case <-ticker.C:
 				c.reconcile()
+			case <-c.reconcileWake:
+				c.reconcile()
 			}
 		}
 	}()
-	fallback := newWorkerApp().routes()
+	fallbackApp := newWorkerApp()
+	go fallbackApp.startCellularPolicyGuard(ctx)
+	fallback := fallbackApp.routes()
 	server := &http.Server{Addr: listen, Handler: securityHeaders(c.handler(fallback)), ReadHeaderTimeout: 5 * time.Second}
 	setShareModuleSource(func() []shareModule {
 		out := []shareModule{}
@@ -307,8 +349,17 @@ func (c *fleetController) forward(w http.ResponseWriter, r *http.Request, id, pa
 		writeError(w, 400, "request too large")
 		return
 	}
-	code, data, err := worker.Request(r.Method, path, b)
+	var code int
+	var data []byte
+	if ctxWorker, ok := worker.(fleetContextRequester); ok {
+		code, data, err = ctxWorker.RequestContext(r.Context(), r.Method, path, b)
+	} else {
+		code, data, err = worker.Request(r.Method, path, b)
+	}
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		writeError(w, 502, "模块后台未响应，其他模块不受影响")
 		return
 	}
@@ -324,11 +375,14 @@ func (c *fleetController) handler(fallback http.Handler) http.Handler {
 		if !ok {
 			return
 		}
-		if err := c.prepareAllWorkers(); err != nil {
+		rollback, err := c.prepareAllWorkersWithRollback()
+		if err != nil {
 			writeError(w, 409, err.Error())
 			return
 		}
-		finishModuleModeChange(w, enabled)
+		if !finishModuleModeChange(w, enabled) {
+			rollback()
+		}
 	})
 	mux.HandleFunc("GET /api/modules", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, c.snapshot()) })
 	mux.HandleFunc("GET /api/checkup", c.fleetCheckup)
@@ -455,6 +509,21 @@ func (c *fleetController) handler(fallback http.Handler) http.Handler {
 		}
 		// Existing notifier polling must stay healthy with no device or several devices.
 		switch r.URL.Path {
+		case "/api/status":
+			operator := "未连接"
+			summary := "多模块模式（未连接模块）"
+			if connected >= 2 {
+				operator = "多模块模式"
+				summary = fmt.Sprintf("已连接 %d 个模块，请在多模块列表选择具体模块", connected)
+			}
+			writeJSON(w, 200, map[string]any{
+				"operator":          operator,
+				"signal_dbm":        nil,
+				"network_mode":      "不可用",
+				"sim_inserted":      false,
+				"hardware_status":   summary,
+				"modules_connected": connected,
+			})
 		case "/api/calls/status":
 			writeJSON(w, 200, map[string]any{"active": nil, "history": []any{}, "polling": true, "poll_interval_s": 3, "last_poll_error": "辅助工具仅在单模块连接时可用"})
 		case "/api/sms", "/api/sms/sent":
@@ -477,23 +546,53 @@ func (c *fleetController) handler(fallback http.Handler) http.Handler {
 }
 
 func (c *fleetController) prepareAllWorkers() error {
+	_, err := c.prepareAllWorkersWithRollback()
+	return err
+}
+
+func (c *fleetController) prepareAllWorkersWithRollback() (func(), error) {
 	c.mu.Lock()
 	if c.paused {
 		c.mu.Unlock()
-		return errors.New(errUpdateActive)
+		return nil, errors.New(errUpdateActive)
 	}
 	c.paused = true
-	workers := []fleetProcess{}
+	if c.pauseTimer != nil {
+		c.pauseTimer.Stop()
+	}
+	timer := time.AfterFunc(90*time.Second, func() {
+		c.mu.Lock()
+		c.paused = false
+		c.pauseTimer = nil
+		c.mu.Unlock()
+	})
+	c.pauseTimer = timer
+	workers := make([]fleetProcess, 0, len(c.workers))
 	for _, w := range c.workers {
 		workers = append(workers, w)
 	}
 	c.mu.Unlock()
-	time.AfterFunc(90*time.Second, func() { c.mu.Lock(); c.paused = false; c.mu.Unlock() })
+
+	prepared := make([]fleetProcess, 0, len(workers))
+	rollback := func() {
+		c.mu.Lock()
+		if c.pauseTimer == timer {
+			timer.Stop()
+			c.pauseTimer = nil
+		}
+		c.paused = false
+		c.mu.Unlock()
+		for _, w := range prepared {
+			_, _, _ = w.Request("POST", "/api/update/cancel", []byte("{}"))
+		}
+	}
 	for _, worker := range workers {
 		code, _, err := worker.Request("POST", "/api/update/prepare", []byte("{}"))
 		if err != nil || code != 200 {
-			return errors.New("模块正在操作或有通话，暂不能重启后台")
+			rollback()
+			return nil, errors.New("模块正在操作或有通话，暂不能重启后台")
 		}
+		prepared = append(prepared, worker)
 	}
-	return nil
+	return rollback, nil
 }

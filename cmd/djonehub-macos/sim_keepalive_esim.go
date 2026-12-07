@@ -32,9 +32,26 @@ type esimCardProfile struct {
 }
 
 type esimReturn struct {
-	ICCID string `json:"iccid"`
-	AID   string `json:"aid"`
-	Since string `json:"since"`
+	ICCID       string `json:"iccid"`
+	AID         string `json:"aid"`
+	Since       string `json:"since"`
+	TargetICCID string `json:"target_iccid,omitempty"`
+	TargetName  string `json:"target_name,omitempty"`
+	ForceSend   bool   `json:"force_send,omitempty"`   // manual "立即保号" must still send after worker restart
+	PendingSend bool   `json:"pending_send,omitempty"` // true until keep-alive SMS has been attempted on target
+}
+
+func hasPendingESIMReturnFor(iccid string) bool {
+	iccid = normICCID(iccid)
+	if iccid == "" {
+		return false
+	}
+	for _, r := range keepAlive.get().Returns {
+		if r.PendingSend && (r.TargetICCID == "" || normICCID(r.TargetICCID) == iccid) && normICCID(r.ICCID) != iccid {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -138,13 +155,23 @@ func (a *app) keepAliveESIM(now time.Time, current string) {
 	}
 	eid := profiles[0].EID
 	if back, ok := file.Returns[eid]; ok {
-		if back.ICCID == current {
+		backICCID := normICCID(back.ICCID)
+		targetICCID := normICCID(back.TargetICCID)
+		if backICCID == current {
 			_ = keepAlive.update(func(f *keepAliveFile) { delete(f.Returns, eid) })
-		} else if claimRotation(back.ICCID) {
-			log.Printf("SIM keep-alive: switching the eSIM card back to %s after an interrupted run", shortICCID(back.ICCID))
+		} else if back.PendingSend && (targetICCID == "" || targetICCID == current) {
+			if claimRotation(current) {
+				log.Printf("SIM keep-alive: resuming pending eSIM keep-alive on %s (force=%v) before returning to %s", shortICCID(current), back.ForceSend, shortICCID(backICCID))
+				go func() {
+					defer releaseRotation()
+					a.finishTargetKeepAliveAndRestore(eid, current, back)
+				}()
+			}
+		} else if claimRotation(backICCID) {
+			log.Printf("SIM keep-alive: switching the eSIM card back to %s after an interrupted run", shortICCID(backICCID))
 			go func() {
 				defer releaseRotation()
-				a.restoreProfile(eid, esimCardProfile{ICCID: back.ICCID, AID: back.AID, EID: eid})
+				a.restoreProfile(eid, esimCardProfile{ICCID: backICCID, AID: back.AID, EID: eid})
 			}()
 		}
 		return
@@ -154,7 +181,7 @@ func (a *app) keepAliveESIM(now time.Time, current string) {
 	}
 	for _, p := range profiles {
 		if !p.Active && keepAlive.get().Plans[p.ICCID].due(now) {
-			if err := a.startProfileKeepAlive(p.ICCID, false); err != nil {
+			if err := a.startProfileKeepAlive(p.ICCID, false, false); err != nil {
 				log.Printf("SIM keep-alive for eSIM %s: %v", shortICCID(p.ICCID), err)
 			}
 			return // one Profile per check
@@ -162,9 +189,42 @@ func (a *app) keepAliveESIM(now time.Time, current string) {
 	}
 }
 
+// finishTargetKeepAliveAndRestore completes an eSIM keep-alive run after a
+// fleet worker restarted for the AT+CFUN=1,1 USB session change: wait cleanly
+// for registration, send the SMS (always when ForceSend, else if still due),
+// mark PendingSend=false, and switch back to the original Profile.
+func (a *app) finishTargetKeepAliveAndRestore(eid, current string, back esimReturn) {
+	settings := forwarding.get()
+	label := shortICCID(current) + phoneSuffix(back.TargetName)
+	if !a.waitOnProfile(current, profileRegisterLimit) {
+		reason := "切换后没注册上网络（可能已停机或没有信号）"
+		_ = updatePlan(current, func(p *keepAlivePlan) { p.LastError = reason })
+		go deliverPush(settings, "SIM 保号失败", fmt.Sprintf("eSIM 号码 %s：%s", label, reason), 2)
+	} else {
+		time.Sleep(15 * time.Second) // let SMS service come up after registration
+		if phone := a.ownNumber(); phone != "" {
+			_ = updatePlan(current, func(p *keepAlivePlan) { p.Phone = phone })
+		}
+		if back.ForceSend || keepAlive.get().Plans[current].due(time.Now()) {
+			if _, err := a.runKeepAlive(current, time.Now()); err != nil {
+				log.Printf("SIM keep-alive for eSIM %s failed: %v", shortICCID(current), err)
+			}
+		}
+	}
+	_ = keepAlive.update(func(f *keepAliveFile) {
+		if r, ok := f.Returns[eid]; ok {
+			r.PendingSend = false
+			f.Returns[eid] = r
+		}
+	})
+	a.restoreProfile(eid, esimCardProfile{ICCID: normICCID(back.ICCID), AID: back.AID, EID: eid})
+}
+
 // startProfileKeepAlive keeps a disabled Profile on this module's eSIM card
-// alive. With background it returns once the run has started.
-func (a *app) startProfileKeepAlive(iccid string, background bool) error {
+// alive. With background it returns once the run has started; manual marks
+// ForceSend so a restarted fleet worker still sends even if the plan isn't due.
+func (a *app) startProfileKeepAlive(iccid string, background bool, manual bool) error {
+	iccid = normICCID(iccid)
 	current := a.simICCID()
 	var target, back esimCardProfile
 	for _, p := range a.cardProfiles(current) {
@@ -186,7 +246,7 @@ func (a *app) startProfileKeepAlive(iccid string, background bool) error {
 	}
 	run := func() {
 		defer releaseRotation()
-		a.rotateKeepAlive(target, back)
+		a.rotateKeepAlive(target, back, manual)
 	}
 	if background {
 		go run()
@@ -196,7 +256,7 @@ func (a *app) startProfileKeepAlive(iccid string, background bool) error {
 	return nil
 }
 
-func (a *app) rotateKeepAlive(target, back esimCardProfile) {
+func (a *app) rotateKeepAlive(target, back esimCardProfile, manual bool) {
 	settings := forwarding.get()
 	label := shortICCID(target.ICCID) + phoneSuffix(target.Name)
 	fail := func(reason string) {
@@ -207,15 +267,29 @@ func (a *app) rotateKeepAlive(target, back esimCardProfile) {
 		if f.Returns == nil {
 			f.Returns = map[string]esimReturn{}
 		}
-		f.Returns[back.EID] = esimReturn{ICCID: back.ICCID, AID: back.AID, Since: time.Now().UTC().Format(time.RFC3339)}
+		f.Returns[back.EID] = esimReturn{
+			ICCID:       back.ICCID,
+			AID:         back.AID,
+			Since:       time.Now().UTC().Format(time.RFC3339),
+			TargetICCID: target.ICCID,
+			TargetName:  target.Name,
+			ForceSend:   manual,
+			PendingSend: true,
+		}
 	})
 	if err != nil {
 		fail("保存失败：" + err.Error())
 		return
 	}
-	log.Printf("SIM keep-alive: switching the eSIM card to %s", shortICCID(target.ICCID))
+	log.Printf("SIM keep-alive: switching the eSIM card to %s (manual=%v)", shortICCID(target.ICCID), manual)
 	if err := a.switchProfileFor(target); err != nil {
 		fail("切换号码失败：" + err.Error())
+		_ = keepAlive.update(func(f *keepAliveFile) {
+			if r, ok := f.Returns[back.EID]; ok {
+				r.PendingSend = false
+				f.Returns[back.EID] = r
+			}
+		})
 		a.restoreProfile(back.EID, back)
 		return
 	}
@@ -230,6 +304,12 @@ func (a *app) rotateKeepAlive(target, back esimCardProfile) {
 			log.Printf("SIM keep-alive for eSIM %s failed: %v", shortICCID(target.ICCID), err)
 		}
 	}
+	_ = keepAlive.update(func(f *keepAliveFile) {
+		if r, ok := f.Returns[back.EID]; ok {
+			r.PendingSend = false
+			f.Returns[back.EID] = r
+		}
+	})
 	a.restoreProfile(back.EID, back)
 }
 

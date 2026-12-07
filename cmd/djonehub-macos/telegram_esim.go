@@ -19,6 +19,12 @@ const esimSwitchFollow = 5 * time.Minute
 // esimSwitchSettle: the module is restarting; don't read the old exit IP.
 var esimSwitchSettle = 20 * time.Second
 
+// esimSwitchIPGrace: once the target ICCID is active and registered, wait at
+// most this long for a running proxy to observe a new exit IP before completing
+// (handles unchanged carrier NAT IPs and voice-only SIMs without a 5-min hang).
+var esimSwitchIPGrace = 20 * time.Second
+var esimSwitchPollInterval = 5 * time.Second
+
 type botProfile struct {
 	esim.ProfileItem
 	AID string
@@ -156,17 +162,48 @@ func botSwitchProfile(ctx context.Context, backend botBackend, m botModule, targ
 	if code != 200 {
 		return "切换失败：" + apiErrorText(data)
 	}
-	// The module restarts and the proxy comes back on the new number.
+	// The module restarts and registers on the new Profile. Complete as soon
+	// as a new exit IP appears, OR once the target ICCID is active and
+	// registered (do not hang 5 min when the proxy is off, the SIM is
+	// voice-only, or carrier NAT kept the same IP).
+	targetICCID := normICCID(target.ICCID)
 	started := time.Now()
 	deadline := started.Add(esimSwitchFollow)
+	var registeredAt time.Time
 	sleepCtx(ctx, esimSwitchSettle)
 	for time.Now().Before(deadline) && ctx.Err() == nil {
 		var s proxyState
-		if _, data, err := backend.call(m.ID, "GET", "/api/proxy", nil); err == nil && json.Unmarshal(data, &s) == nil &&
-			s.Interface != "" && s.PublicIP != "" && s.PublicIP != before.PublicIP {
-			return fmt.Sprintf("✅ %s 已切换到 %s\n出口 IP：%s → %s（%.0f 秒）", m.Name, title, orDash(before.PublicIP), s.PublicIP, time.Since(started).Seconds())
+		proxyOK := false
+		if _, data, err := backend.call(m.ID, "GET", "/api/proxy", nil); err == nil && json.Unmarshal(data, &s) == nil {
+			proxyOK = true
+			if s.Interface != "" && s.PublicIP != "" && s.PublicIP != before.PublicIP {
+				return fmt.Sprintf("✅ %s 已切换到 %s\n出口 IP：%s → %s（%.0f 秒）", m.Name, title, orDash(before.PublicIP), s.PublicIP, time.Since(started).Seconds())
+			}
 		}
-		sleepCtx(ctx, 5*time.Second)
+		var st struct {
+			ICCID     string `json:"iccid"`
+			RegStatus int    `json:"reg_status"`
+			Operator  string `json:"operator"`
+		}
+		if code, data, err := backend.call(m.ID, "GET", "/api/status", nil); err == nil && code == 200 && json.Unmarshal(data, &st) == nil {
+			if targetICCID != "" && normICCID(st.ICCID) == targetICCID && (st.RegStatus == 1 || st.RegStatus == 5) {
+				if registeredAt.IsZero() {
+					registeredAt = time.Now()
+				}
+				proxyRunning := proxyOK && s.Running || before.Running
+				if !proxyRunning || time.Since(registeredAt) >= esimSwitchIPGrace {
+					detail := "已注册"
+					if strings.TrimSpace(st.Operator) != "" {
+						detail = strings.TrimSpace(st.Operator) + " 已注册"
+					}
+					if s.PublicIP != "" {
+						return fmt.Sprintf("✅ %s 已切换到 %s（%s，%.0f 秒）\n出口 IP：%s", m.Name, title, detail, time.Since(started).Seconds(), s.PublicIP)
+					}
+					return fmt.Sprintf("✅ %s 已切换到 %s（%s，%.0f 秒）", m.Name, title, detail, time.Since(started).Seconds())
+				}
+			}
+		}
+		sleepCtx(ctx, esimSwitchPollInterval)
 	}
 	return fmt.Sprintf("已切换到 %s，网络还在恢复，稍后发 /ip 查看。", title)
 }

@@ -18,9 +18,15 @@ func sendFull(send apduSender, apdu []byte, channel byte) ([]byte, uint16, error
 	if sw>>8 == 0x6C {
 		// Resend with the length the card asked for: replace Le, or add it.
 		retry := append([]byte{}, apdu...)
-		if len(apdu) == 5 {
+		switch {
+		case len(apdu) == 5:
+			// Case 2S: CLA INS P1 P2 Le
 			retry[4] = byte(sw)
-		} else {
+		case len(apdu) > 5 && apdu[4] != 0 && len(apdu) == 6+int(apdu[4]):
+			// Case 4S: CLA INS P1 P2 Lc Data Le
+			retry[len(retry)-1] = byte(sw)
+		default:
+			// Case 1 / Case 3S (no Le): append Le
 			retry = append(retry, byte(sw))
 		}
 		if data, sw, err = send(retry); err != nil {

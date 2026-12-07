@@ -302,18 +302,19 @@ func TestGetEffectiveAIDPlanUsesFullStaticWithoutKnownAIDs(t *testing.T) {
 	}
 }
 
-func TestGetEffectiveAIDPlanIgnoresSeededAIDs(t *testing.T) {
+func TestGetEffectiveAIDPlanPrioritizesSeededAIDsWithStaticFallback(t *testing.T) {
 	seeded := mustHexAIDs(t, "A0000005591010FFFFFFFF8900000101")
 	mgr := newManagerWithChannelFactory("dev-esim", nil, nil, nil, nil)
 	mgr.SeedDiscoveredEUICCs([]EUICCInfo{{AID: seeded[0], EID: "eid-1", Spec: EUICCSpecSGP22}})
 
 	plan := mgr.getEffectiveAIDPlan()
 
-	if plan.Policy != aidScanPolicyFullStatic {
-		t.Fatalf("Policy=%q want %q", plan.Policy, aidScanPolicyFullStatic)
+	if plan.Policy != aidScanPolicyDiscoveredFirst {
+		t.Fatalf("Policy=%q want %q", plan.Policy, aidScanPolicyDiscoveredFirst)
 	}
-	if got, want := aidHexList(plan.AIDs), aidHexList(AIDs); !reflect.DeepEqual(got, want) {
-		t.Fatalf("plan AIDs=%v want full static AIDs %v", got, want)
+	want := append(aidHexList(seeded), aidHexList(AIDs)...)
+	if got := aidHexList(plan.AIDs); !reflect.DeepEqual(got, want) {
+		t.Fatalf("plan AIDs=%v want discovered-first + static fallback %v", got, want)
 	}
 }
 
@@ -328,18 +329,19 @@ func TestGetEffectiveAIDsClonesPlanAIDs(t *testing.T) {
 	}
 }
 
-func TestSeedDiscoveredEUICCsDoesNotChangeScanPlan(t *testing.T) {
+func TestSeedDiscoveredEUICCsPrioritizesScanPlan(t *testing.T) {
 	aid := mustHexAIDs(t, "A0000005591010FFFFFFFF8900000199")[0]
 	mgr := newManagerWithChannelFactory("dev-esim", nil, nil, nil, nil)
 
 	mgr.SeedDiscoveredEUICCs([]EUICCInfo{{AID: aid, EID: "eid-1", Spec: EUICCSpecSGP22}})
 
 	plan := mgr.getEffectiveAIDPlan()
-	if plan.Policy != aidScanPolicyFullStatic {
-		t.Fatalf("Policy=%q want %q after seeding discovered eUICC", plan.Policy, aidScanPolicyFullStatic)
+	if plan.Policy != aidScanPolicyDiscoveredFirst {
+		t.Fatalf("Policy=%q want %q after seeding discovered eUICC", plan.Policy, aidScanPolicyDiscoveredFirst)
 	}
-	if got, want := aidHexList(plan.AIDs), aidHexList(AIDs); !reflect.DeepEqual(got, want) {
-		t.Fatalf("plan AIDs=%v want full static AIDs %v", got, want)
+	want := append(aidHexList([][]byte{aid}), aidHexList(AIDs)...)
+	if got := aidHexList(plan.AIDs); !reflect.DeepEqual(got, want) {
+		t.Fatalf("plan AIDs=%v want discovered-first + static fallback %v", got, want)
 	}
 }
 
@@ -463,8 +465,8 @@ func TestForEachEUICCAlwaysUsesFullStaticScan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second forEachEUICC() error=%v, attempts=%v", err, seenAttempts)
 	}
-	if wantAttempts := aidHexList(AIDs[:4]); !reflect.DeepEqual(seenAttempts, wantAttempts) {
-		t.Fatalf("second attempted AIDs=%v want fresh full scan %v", seenAttempts, wantAttempts)
+	if wantAttempts := []string{targetHex}; !reflect.DeepEqual(seenAttempts, wantAttempts) {
+		t.Fatalf("second attempted AIDs=%v want discovered-first hit %v", seenAttempts, wantAttempts)
 	}
 	if callbackAID != targetHex {
 		t.Fatalf("second callback AID=%s want %s", callbackAID, targetHex)
@@ -965,10 +967,9 @@ func TestSwitchProfileCustomAPDUErrorFailsWithoutConfirmationRead(t *testing.T) 
 		return &lpa.Client{APDU: transmitter}, nil
 	}, nil, nil, nil)
 	mgr.profilesLoader = func() ([]EUICCProfiles, error) {
-		if !mgr.opMu.TryLock() {
+		if mgr.hasActiveWriteOperation() {
 			return nil, ErrOperationInProgress
 		}
-		mgr.opMu.Unlock()
 		return nil, errors.New("RefreshProfiles should not be used during locked switch confirmation")
 	}
 	mgr.postSwitchMinDelay = time.Millisecond
@@ -1640,8 +1641,8 @@ func TestPatchCachedActiveProfileClearsAllOtherProfilesOnDevice(t *testing.T) {
 	if got.Profiles[0].Profiles[1].State != 1 || got.Profiles[0].Profiles[1].StateText != "已启用" {
 		t.Fatalf("target profile = %#v, want enabled", got.Profiles[0].Profiles[1])
 	}
-	if got.Profiles[1].Profiles[0].State != 0 || got.Profiles[1].Profiles[0].StateText != "已禁用" {
-		t.Fatalf("other group's previously enabled profile = %#v, want disabled", got.Profiles[1].Profiles[0])
+	if got.Profiles[1].Profiles[0].State != 1 || got.Profiles[1].Profiles[0].StateText != "已启用" {
+		t.Fatalf("other eUICC group's previously enabled profile = %#v, want preserved (dual-SE)", got.Profiles[1].Profiles[0])
 	}
 	if got.Profiles[1].Profiles[1].State != 0 || got.Profiles[1].Profiles[1].StateText != "已禁用" {
 		t.Fatalf("other group's inactive profile = %#v, want stay disabled", got.Profiles[1].Profiles[1])

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -77,14 +78,63 @@ func (a *adbClient) sendLocked(cmd, arg0, arg1 uint32, payload []byte, timeout t
 	return nil
 }
 
+// Per-client leftover buffer for bulk-IN reads that coalesce header + payload
+// (or multiple packets) in a single USB transfer. Stored in a side table so
+// both darwin and windows builds share the same logic without altering
+// platform-specific adbClient structs.
+var (
+	adbReadBufMu sync.Mutex
+	adbReadBufs  = map[*adbClient][]byte{}
+)
+
+func takeADBReadBuf(a *adbClient, n int) []byte {
+	adbReadBufMu.Lock()
+	defer adbReadBufMu.Unlock()
+	rem := adbReadBufs[a]
+	if len(rem) == 0 {
+		return nil
+	}
+	if len(rem) <= n {
+		delete(adbReadBufs, a)
+		return rem
+	}
+	taken := append([]byte(nil), rem[:n]...)
+	adbReadBufs[a] = append([]byte(nil), rem[n:]...)
+	return taken
+}
+
+func putADBReadBuf(a *adbClient, extra []byte) {
+	if len(extra) == 0 {
+		return
+	}
+	adbReadBufMu.Lock()
+	defer adbReadBufMu.Unlock()
+	adbReadBufs[a] = append(adbReadBufs[a], extra...)
+}
+
+func clearADBReadBuf(a *adbClient) {
+	adbReadBufMu.Lock()
+	delete(adbReadBufs, a)
+	adbReadBufMu.Unlock()
+}
+
 func (a *adbClient) readExactlyLocked(n int, deadline time.Time) ([]byte, error) {
 	if n == 0 {
 		return []byte{}, nil
 	}
 	out := make([]byte, 0, n)
+	if cached := takeADBReadBuf(a, n); len(cached) > 0 {
+		out = append(out, cached...)
+		if len(out) == n {
+			return out, nil
+		}
+	}
 	buf := make([]byte, 512)
-	for len(out) < n && time.Now().Before(deadline) {
+	for len(out) < n {
 		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
 		if remaining > 100*time.Millisecond {
 			remaining = 100 * time.Millisecond
 		}
@@ -100,9 +150,11 @@ func (a *adbClient) readExactlyLocked(n int, deadline time.Time) ([]byte, error)
 		}
 		need := n - len(out)
 		if got > need {
-			got = need
+			out = append(out, buf[:need]...)
+			putADBReadBuf(a, buf[need:got])
+		} else {
+			out = append(out, buf[:got]...)
 		}
-		out = append(out, buf[:got]...)
 	}
 	if len(out) != n {
 		return nil, fmt.Errorf("等待模块 ADB 数据超时（需要 %d 字节，得到 %d）", n, len(out))
@@ -329,6 +381,7 @@ func (a *adbClient) shellChecked(command string, timeout time.Duration) (string,
 		msg, err := a.receiveLocked(deadline)
 		if err != nil {
 			a.connected = false
+			clearADBReadBuf(a)
 			_ = a.closeStreamLocked(stream)
 			return output.String(), 0, err
 		}
@@ -350,12 +403,14 @@ func (a *adbClient) shellChecked(command string, timeout time.Duration) (string,
 			status, ok := parseADBStatus(output.String(), token)
 			if !ok {
 				a.connected = false
+				clearADBReadBuf(a)
 				return output.String(), 0, errors.New("模块 shell 没有返回退出状态")
 			}
 			return output.String(), status, nil
 		}
 	}
 	a.connected = false
+	clearADBReadBuf(a)
 	_ = a.closeStreamLocked(stream)
 	return output.String(), 0, fmt.Errorf("等待模块 shell 超时")
 }
@@ -411,7 +466,11 @@ func (a *adbClient) push(data []byte, remotePath string, mode uint32, timeout ti
 		_ = a.closeStreamLocked(stream)
 		return err
 	}
-	chunkCapacity := adbMaxPayload - 8
+	maxPayload := a.remoteMaxPayload
+	if maxPayload <= 8 || maxPayload > adbMaxPayload {
+		maxPayload = adbMaxPayload
+	}
+	chunkCapacity := maxPayload - 8
 	for offset := 0; offset < len(data); offset += chunkCapacity {
 		end := offset + chunkCapacity
 		if end > len(data) {

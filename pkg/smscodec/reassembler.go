@@ -25,18 +25,37 @@ func NewReassembler() *Reassembler {
 	return &Reassembler{cache: make(map[string][]Fragment)}
 }
 
+const defaultFragmentTTL = 15 * time.Minute
+
 func (r *Reassembler) Add(sender string, concat ConcatInfo, content string) (complete bool, fullContent string) {
 	if !concat.IsConcat {
 		return true, content
+	}
+	if concat.Total <= 0 || concat.Seq <= 0 || concat.Seq > concat.Total {
+		return false, ""
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	now := time.Now()
+	cutoff := now.Add(-defaultFragmentTTL)
 	key := fmt.Sprintf("%s_%d", sender, concat.Ref)
-	fragments := r.cache[key]
+	existing := r.cache[key]
+	// Drop stale fragments and fragments from an unrelated Total count (8-bit GSM Ref wraparound).
+	fragments := existing[:0]
+	for _, f := range existing {
+		if f.Total != concat.Total {
+			continue
+		}
+		if !f.Time.IsZero() && !f.Time.After(cutoff) {
+			continue
+		}
+		fragments = append(fragments, f)
+	}
 	for _, f := range fragments {
 		if f.Seq == concat.Seq {
+			r.cache[key] = fragments
 			return false, ""
 		}
 	}
@@ -45,7 +64,7 @@ func (r *Reassembler) Add(sender string, concat ConcatInfo, content string) (com
 		Total:   concat.Total,
 		Seq:     concat.Seq,
 		Content: content,
-		Time:    time.Now(),
+		Time:    now,
 	})
 	r.cache[key] = fragments
 

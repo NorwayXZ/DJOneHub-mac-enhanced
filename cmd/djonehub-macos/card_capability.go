@@ -47,7 +47,15 @@ func cardCapabilityFor(iccid string) *cardCapability {
 }
 
 func allCardCapabilities() map[string]cardCapability {
-	return cardCapabilities.get().Cards
+	src := cardCapabilities.get().Cards
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]cardCapability, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // noteCardCapability probes the card in the module once per ICCID, after it
@@ -65,7 +73,14 @@ func (a *app) noteCardCapability(iccid, cregResp, ceregResp string) {
 	if done {
 		return
 	}
-	cscaResp, err := a.usbAT.Command("AT+CSCA?", 3*time.Second)
+	u := a.currentUSBAT()
+	if u == nil {
+		capabilityCheckedMu.Lock()
+		delete(capabilityChecked, iccid)
+		capabilityCheckedMu.Unlock()
+		return
+	}
+	cscaResp, err := u.Command("AT+CSCA?", 3*time.Second)
 	if err != nil {
 		capabilityCheckedMu.Lock()
 		delete(capabilityChecked, iccid)

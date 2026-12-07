@@ -97,9 +97,30 @@ func (c *fleetController) route(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+func (c *fleetController) isAllowedModuleID(id string) bool {
+	if id == "" || strings.ContainsAny(id, "/\\\x00") || strings.Contains(id, "..") {
+		return false
+	}
+	if fleetIDPattern.MatchString(id) {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, b := range c.registry.Bindings {
+		if b.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // offlineESIM answers the eSIM page of a module whose worker is not running
 // with the profiles read last time and the reason, instead of an endless wait.
 func (c *fleetController) offlineESIM(w http.ResponseWriter, id string) {
+	if !c.isAllowedModuleID(id) {
+		writeError(w, http.StatusBadRequest, "invalid module id")
+		return
+	}
 	c.mu.Lock()
 	_, connected := c.devices[id]
 	needsConfirm := connected && c.approved[id] != c.devices[id].Session
@@ -240,7 +261,7 @@ func (c *fleetController) mergedCalls(w http.ResponseWriter) {
 	c.mu.Lock()
 	c.callOwner, c.callOwnerAt = owner, time.Now()
 	c.mu.Unlock()
-	c.replayAudioHost()
+	go c.replayAudioHostAsync()
 	writeJSON(w, 200, map[string]any{"active": active, "history": history, "polling": polling, "poll_interval_s": 3, "last_poll_error": strings.Join(errorsSeen, "；"), "audio": audio, "host": host})
 }
 
@@ -276,17 +297,37 @@ func (c *fleetController) registerAudioHost(w http.ResponseWriter, r *http.Reque
 	_, _ = w.Write(body)
 }
 
+type audioHostTarget struct {
+	id, session string
+	worker      fleetProcess
+}
+
+func (c *fleetController) replayAudioHostAsync() {
+	if !c.audioHostReplayMu.TryLock() {
+		return
+	}
+	defer c.audioHostReplayMu.Unlock()
+	c.replayAudioHostLocked()
+}
+
 func (c *fleetController) replayAudioHost() {
+	c.audioHostReplayMu.Lock()
+	defer c.audioHostReplayMu.Unlock()
+	c.replayAudioHostLocked()
+}
+
+func (c *fleetController) replayAudioHostLocked() {
 	c.mu.Lock()
-	body := c.audioHostBody
-	pending := []fleetTarget{}
-	if body != nil {
+	body := append([]byte(nil), c.audioHostBody...)
+	pending := []audioHostTarget{}
+	if len(body) > 0 {
 		if c.audioHostSent == nil {
 			c.audioHostSent = map[string]string{}
 		}
 		for _, b := range c.registry.Bindings {
-			if w := c.workers[b.ID]; w != nil && c.audioHostSent[b.ID] != c.workerSessions[b.ID] {
-				pending = append(pending, fleetTarget{id: b.ID, worker: w})
+			session := c.workerSessions[b.ID]
+			if w := c.workers[b.ID]; w != nil && c.audioHostSent[b.ID] != session {
+				pending = append(pending, audioHostTarget{id: b.ID, session: session, worker: w})
 			}
 		}
 	}
@@ -294,7 +335,11 @@ func (c *fleetController) replayAudioHost() {
 	for _, t := range pending {
 		if code, _, err := t.worker.Request("POST", "/api/calls/audio/host/register", body); err == nil && code < 300 {
 			c.mu.Lock()
-			c.audioHostSent[t.id] = c.workerSessions[t.id]
+			// Only mark sent if the worker did not restart with a new session
+			// while the HTTP request was in flight.
+			if c.workerSessions[t.id] == t.session {
+				c.audioHostSent[t.id] = t.session
+			}
 			c.mu.Unlock()
 		}
 	}

@@ -12,6 +12,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 	"unsafe"
@@ -122,21 +123,36 @@ func openDJIUSBADB() (*adbClient, error) {
 	}, nil
 }
 
+// adbCloseWait bounds how long Close waits for libusb cleanup after physical unplug.
+const adbCloseWait = 2 * time.Second
+
 func (a *adbClient) Close() {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	handle, ctx, iface := a.handle, a.ctx, a.iface
 	a.server = nil
-	if a.handle == nil {
-		return
-	}
-	C.libusb_release_interface(a.handle, C.int(a.iface))
-	C.libusb_close(a.handle)
-	C.libusb_exit(a.ctx)
 	a.handle = nil
 	a.ctx = nil
+	a.connected = false
+	clearADBReadBuf(a)
+	a.mu.Unlock()
+	if handle == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		C.libusb_release_interface(handle, C.int(iface))
+		C.libusb_close(handle)
+		C.libusb_exit(ctx)
+	}()
+	select {
+	case <-done:
+	case <-time.After(adbCloseWait):
+		log.Printf("USB ADB cleanup still running after %s; continuing without it", adbCloseWait)
+	}
 }
 
 func (a *adbClient) usbOpen() bool { return a.handle != nil }
@@ -151,6 +167,10 @@ func (a *adbClient) bulkWrite(payload []byte, timeout time.Duration) error {
 	if len(payload) == 0 {
 		return nil
 	}
+	timeoutMS, ok := libusbTimeoutMS(timeout)
+	if !ok {
+		return fmt.Errorf("USB ADB bulk write: %w", errADBTimeout)
+	}
 	var transferred C.int
 	rc := C.libusb_bulk_transfer(
 		a.handle,
@@ -158,7 +178,7 @@ func (a *adbClient) bulkWrite(payload []byte, timeout time.Duration) error {
 		(*C.uchar)(unsafe.Pointer(&payload[0])),
 		C.int(len(payload)),
 		&transferred,
-		C.uint(timeout.Milliseconds()),
+		timeoutMS,
 	)
 	if rc != 0 {
 		return fmt.Errorf("USB ADB bulk write: %s", usbErrorName(rc))
@@ -170,6 +190,10 @@ func (a *adbClient) bulkWrite(payload []byte, timeout time.Duration) error {
 }
 
 func (a *adbClient) bulkRead(buf []byte, timeout time.Duration) (int, error) {
+	timeoutMS, ok := libusbTimeoutMS(timeout)
+	if !ok {
+		return 0, errADBTimeout
+	}
 	var transferred C.int
 	rc := C.libusb_bulk_transfer(
 		a.handle,
@@ -177,7 +201,7 @@ func (a *adbClient) bulkRead(buf []byte, timeout time.Duration) (int, error) {
 		(*C.uchar)(unsafe.Pointer(&buf[0])),
 		C.int(len(buf)),
 		&transferred,
-		C.uint(timeout.Milliseconds()),
+		timeoutMS,
 	)
 	if rc != 0 {
 		if rc == C.LIBUSB_ERROR_TIMEOUT {

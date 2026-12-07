@@ -70,11 +70,14 @@ type Manager struct {
 	reqPool sync.Pool
 
 	// 状态
-	running  bool
-	busy     bool
-	busyMu   sync.Mutex
-	healthy  bool
-	eofCount int // readLoop 中连续 EOF 计数，用于检测设备断开
+	stateMu   sync.RWMutex
+	running   bool
+	busyCount int
+	busyMu    sync.Mutex
+	healthy   bool
+	eofCount  int // readLoop 中连续 EOF 计数，用于检测设备断开
+
+	smsStorageMu sync.Mutex // 串行化 +CMTI / CheckAllSMS 的 AT+CPMS 存储切换与读取删除
 
 	atTimeoutMu     sync.Mutex
 	atTimeoutStreak int
@@ -169,6 +172,7 @@ func New(cfg config.DeviceConfig) (*Manager, error) {
 		triggerChan:  make(chan struct{}, 1),
 		ready:        make(chan struct{}),
 		healthy:      true,
+		qpcmvChan:    make(chan int, 4),
 		reassembler:  smscodec.NewReassembler(),
 		ussdChan:     make(chan USSDResult, 1),
 		apduSessions: make(map[int]apduSessionInfo),
@@ -308,7 +312,42 @@ func currentProcessTaskPIDSet() map[int]struct{} {
 
 // SetSMSCallback 设置短信接收回调
 func (m *Manager) SetSMSCallback(cb SMSCallback) {
+	m.infoMu.Lock()
 	m.smsCallback = cb
+	m.infoMu.Unlock()
+}
+
+func (m *Manager) getSMSCallback() SMSCallback {
+	m.infoMu.RLock()
+	cb := m.smsCallback
+	m.infoMu.RUnlock()
+	return cb
+}
+
+func (m *Manager) isRunning() bool {
+	m.stateMu.RLock()
+	v := m.running
+	m.stateMu.RUnlock()
+	return v
+}
+
+func (m *Manager) setRunning(v bool) {
+	m.stateMu.Lock()
+	m.running = v
+	m.stateMu.Unlock()
+}
+
+func (m *Manager) isHealthy() bool {
+	m.stateMu.RLock()
+	v := m.healthy
+	m.stateMu.RUnlock()
+	return v
+}
+
+func (m *Manager) setHealthy(v bool) {
+	m.stateMu.Lock()
+	m.healthy = v
+	m.stateMu.Unlock()
 }
 
 // SetNewSMSHandler 设置新短信索引回调 (当收到 URC 时调用，用于接管读取流程)
@@ -354,6 +393,8 @@ func (m *Manager) SetHangupCallback(fn func()) {
 
 // GetQPCMVChan 获取 +QPCMV URC 流控通道 (0=模块忙, 1=就绪)
 func (m *Manager) GetQPCMVChan() <-chan int {
+	m.infoMu.Lock()
+	defer m.infoMu.Unlock()
 	if m.qpcmvChan == nil {
 		m.qpcmvChan = make(chan int, 4)
 	}
@@ -438,7 +479,7 @@ func (m *Manager) recordATTimeout(req commandRequest) (int, bool) {
 }
 
 func (m *Manager) tripATTimeoutWatchdog(cmd string, failures int) {
-	if !m.running {
+	if !m.isRunning() {
 		return
 	}
 	logger.Warn(fmt.Sprintf("[%s] AT 连续超时达到阈值，触发控制面恢复", m.cfg.ID),
@@ -446,7 +487,7 @@ func (m *Manager) tripATTimeoutWatchdog(cmd string, failures int) {
 		"port", m.atPort,
 		"failures", failures,
 		"threshold", atTimeoutWatchdogThreshold)
-	m.healthy = false
+	m.setHealthy(false)
 	m.Stop()
 	m.notifyDisconnect("at_timeout_threshold")
 }
@@ -455,7 +496,7 @@ func (m *Manager) tripATTimeoutWatchdog(cmd string, failures int) {
 func (m *Manager) Start() error {
 	if m.pureQMIBackend() {
 		logger.Info(fmt.Sprintf("[%s] 纯 QMI 模式，跳过 AT 管理器启动", m.cfg.ID), "at_port", m.atPort)
-		m.running = false
+		m.setRunning(false)
 		m.markReady()
 		return nil
 	}
@@ -482,7 +523,7 @@ func (m *Manager) Start() error {
 	}
 
 	m.port.SetReadTimeout(100 * time.Millisecond)
-	m.running = true
+	m.setRunning(true)
 
 	// 启动读取协程
 	m.loopWG.Add(1)
@@ -503,6 +544,7 @@ func (m *Manager) Start() error {
 	go func() {
 		defer m.loopWG.Done()
 		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-m.stop:
@@ -542,12 +584,12 @@ func (m *Manager) handleFatalSerialRuntimeErr(err error, phase string, cmd strin
 	if !isFatalSerialRuntimeErr(err) {
 		return
 	}
-	if !m.running {
+	if !m.isRunning() {
 		return
 	}
 	logger.Warn(fmt.Sprintf("[%s] AT 串口运行期失效，触发恢复", m.cfg.ID),
 		"phase", phase, "cmd", cmd, "port", m.atPort, "err", err)
-	m.healthy = false
+	m.setHealthy(false)
 	m.Stop()
 	m.notifyDisconnect("serial_runtime_error")
 }
@@ -560,7 +602,7 @@ func (m *Manager) Stop() {
 		if m.port != nil {
 			m.port.Close()
 		}
-		m.running = false
+		m.setRunning(false)
 	})
 }
 
@@ -646,6 +688,10 @@ func (m *Manager) handleCommand(req commandRequest) {
 RespLoop:
 	for {
 		select {
+		case <-m.stop:
+			req.errChan <- errors.New("manager stopped")
+			return
+
 		case <-timeoutTimer.C:
 			// 超时时尝试发送 ESC (0x1B) 以取消可能的挂起操作（如短信输入）
 			m.port.Write([]byte{0x1B})
@@ -686,7 +732,7 @@ RespLoop:
 				}
 				req.errChan <- fmt.Errorf("设备返回错误: %s", strings.Join(fullResponse, "\n"))
 				break RespLoop
-			} else if strings.Contains(line, ">") {
+			} else if req.interactive && strings.Contains(line, ">") {
 				m.resetATTimeoutWatchdog()
 				fullResponse = append(fullResponse, line)
 				if !req.silent {
@@ -696,7 +742,7 @@ RespLoop:
 						"cost", time.Since(startTime).Truncate(time.Millisecond).String())
 				}
 
-				if req.interactive && req.waitPrompt && req.followUp != "" {
+				if req.waitPrompt && req.followUp != "" {
 					// 收到提示符，立即发送后续指令
 					m.port.Write([]byte(req.followUp))
 					// 继续等待最终响应 (OK/ERROR)
@@ -762,14 +808,12 @@ func (m *Manager) readLoop() {
 			if err == io.EOF {
 				m.eofCount++
 				if m.eofCount >= 30 { // 连续 30 次 EOF（约 3 秒）
+					logger.Warn(fmt.Sprintf("[%s] 串口连续 %d 次 EOF，判定设备已断开", m.cfg.ID, m.eofCount))
 					select {
+					case m.rxChan <- rxMsg{Err: fmt.Errorf("连续 %d 次 EOF，判定设备已断开", m.eofCount)}:
 					case <-m.stop:
-						return
-					default:
-						logger.Warn(fmt.Sprintf("[%s] 串口连续 %d 次 EOF，判定设备已断开", m.cfg.ID, m.eofCount))
-						m.rxChan <- rxMsg{Err: fmt.Errorf("连续 %d 次 EOF，判定设备已断开", m.eofCount)}
-						return
 					}
+					return
 				}
 				time.Sleep(100 * time.Millisecond)
 				continue
@@ -777,12 +821,10 @@ func (m *Manager) readLoop() {
 			m.eofCount = 0 // 非 EOF 错误时重置计数
 
 			select {
+			case m.rxChan <- rxMsg{Err: err}:
 			case <-m.stop:
-				return
-			default:
-				m.rxChan <- rxMsg{Err: err}
-				return
 			}
+			return
 		}
 
 		if n > 0 {
@@ -1436,9 +1478,12 @@ func (m *Manager) handleURC(line string) {
 	if fr.Key == "+QPCMV" {
 		rest := parseURCAfterColon(s)
 		if v, ok := parseInt(strings.TrimSpace(rest)); ok {
-			if m.qpcmvChan != nil {
+			m.infoMu.RLock()
+			ch := m.qpcmvChan
+			m.infoMu.RUnlock()
+			if ch != nil {
 				select {
-				case m.qpcmvChan <- v:
+				case ch <- v:
 				default:
 				}
 			}
@@ -1468,6 +1513,9 @@ func (m *Manager) readAndProcessSMSFromStorage(storage, index string) {
 		logger.Warn(fmt.Sprintf("[%s] 短信索引非法，跳过读取", m.cfg.ID), "index", index)
 		return
 	}
+
+	m.smsStorageMu.Lock()
+	defer m.smsStorageMu.Unlock()
 
 	normalizedStorage, hasStorage := normalizeSMSStorage(storage)
 	if hasStorage {
@@ -1515,8 +1563,8 @@ func (m *Manager) readAndProcessSMSFromStorage(storage, index string) {
 	logger.Debug(fmt.Sprintf("[%s] 短信内容", m.cfg.ID), "sender", sender, "content", content)
 
 	// 回调通知
-	if m.smsCallback != nil {
-		m.smsCallback(sender, content, timestamp)
+	if cb := m.getSMSCallback(); cb != nil {
+		cb(sender, content, timestamp)
 	}
 
 	// 删除已读短信
@@ -1703,7 +1751,7 @@ func (m *Manager) executeAT(cmd string, timeout time.Duration, silent, highPrior
 	if !m.CanExecuteAT() {
 		return "", errors.New("AT 管理器未启动或不可用")
 	}
-	if !m.healthy {
+	if !m.isHealthy() {
 		return "", errors.New("设备异常")
 	}
 
@@ -1762,10 +1810,14 @@ func (m *Manager) executeAT(cmd string, timeout time.Duration, silent, highPrior
 	}
 }
 
-// SetBusy 设置忙碌状态
+// SetBusy 设置忙碌状态（引用计数，支持并发/嵌套调用不提前清除）
 func (m *Manager) SetBusy(busy bool) {
 	m.busyMu.Lock()
-	m.busy = busy
+	if busy {
+		m.busyCount++
+	} else if m.busyCount > 0 {
+		m.busyCount--
+	}
 	m.busyMu.Unlock()
 }
 
@@ -1773,12 +1825,12 @@ func (m *Manager) SetBusy(busy bool) {
 func (m *Manager) IsBusy() bool {
 	m.busyMu.Lock()
 	defer m.busyMu.Unlock()
-	return m.busy
+	return m.busyCount > 0
 }
 
 // IsHealthy 返回健康状态
 func (m *Manager) IsHealthy() bool {
-	return m.healthy && m.running
+	return m.isHealthy() && m.isRunning()
 }
 
 // HasATPort 返回当前管理器是否配置了可用的 AT 端口。
@@ -1793,7 +1845,7 @@ func (m *Manager) ATPort() string {
 
 // CanExecuteAT 返回当前管理器是否已启动，可接受 AT 命令。
 func (m *Manager) CanExecuteAT() bool {
-	return !m.pureQMIBackend() && m.HasATPort() && m.running
+	return !m.pureQMIBackend() && m.HasATPort() && m.isRunning()
 }
 
 func (m *Manager) SetAPDUArbiter(arbiter *apduarbiter.Arbiter) {
@@ -1922,31 +1974,131 @@ func (m *Manager) Close() error {
 	return nil
 }
 
-// CheckAllSMS 检查所有短信（轮询模式）
+type indexedCMGLPDU struct {
+	index  string
+	pduHex string
+}
+
+func parseIndexedCMGLPDUs(resp string) []indexedCMGLPDU {
+	lines := splitLines(resp)
+	out := make([]indexedCMGLPDU, 0)
+	for i := 0; i < len(lines); i++ {
+		if !strings.HasPrefix(lines[i], "+CMGL:") {
+			continue
+		}
+		header := strings.TrimSpace(strings.TrimPrefix(lines[i], "+CMGL:"))
+		idxField := header
+		if comma := strings.IndexByte(header, ','); comma >= 0 {
+			idxField = header[:comma]
+		}
+		idx, ok := normalizeSMSIndex(idxField)
+		if i+1 < len(lines) {
+			next := strings.TrimSpace(lines[i+1])
+			if next != "" && next != "OK" {
+				pdu, _ := smscodec.TrimFullPDUHexByATHeader(next, lines[i])
+				if ok {
+					out = append(out, indexedCMGLPDU{index: idx, pduHex: pdu})
+				}
+			}
+			i++
+		}
+	}
+	return out
+}
+
+func (m *Manager) decodePDUWithMeta(raw string) (sender, content string, timestamp time.Time, concat smscodec.ConcatInfo) {
+	timestamp = time.Now()
+
+	b, err := hex.DecodeString(raw)
+	if err != nil {
+		logger.Error(fmt.Sprintf("[%s] PDU 十六进制解码失败", m.cfg.ID), "err", err)
+		content = fmt.Sprintf("[解码失败] %s", raw)
+		return
+	}
+
+	if len(b) > 0 {
+		smscLen := int(b[0])
+		if len(b) > smscLen+1 {
+			b = b[smscLen+1:]
+		}
+	}
+
+	decodedSender, decodedContent, msgTime, decodedConcat, err := smscodec.DecodeDeliverTPDU(b)
+	if err != nil {
+		logger.Error(fmt.Sprintf("[%s] TPDU 解码失败", m.cfg.ID), "err", err)
+		content = fmt.Sprintf("[解析失败] %s", raw)
+		return
+	}
+
+	sender = decodedSender
+	content = decodedContent
+	concat = decodedConcat
+	if !msgTime.IsZero() {
+		timestamp = msgTime
+	}
+
+	if concat.IsConcat {
+		complete, full := m.reassembler.Add(sender, concat, content)
+		if !complete {
+			return sender, "", timestamp, concat
+		}
+		content = full
+	}
+	return sender, content, timestamp, concat
+}
+
+// CheckAllSMS 检查所有短信（轮询模式）。
+// 仅按单条索引删除已完成或单条短信，避免使用 AT+CMGD=1,4 误删未读新短信或未收齐的长短信分片。
 func (m *Manager) CheckAllSMS() {
 	if m.IsBusy() {
 		return
 	}
 
-	pdus, err := m.SMSListAllPDU()
+	m.smsStorageMu.Lock()
+	defer m.smsStorageMu.Unlock()
+
+	resp, err := m.ExecuteAT("AT+CMGL=4", 10*time.Second)
 	if err != nil {
 		logger.Warn(fmt.Sprintf("[%s] 检查短信失败", m.cfg.ID), "err", err)
 		return
 	}
-
-	if len(pdus) == 0 {
+	if strings.TrimSpace(resp) == "OK" {
 		return
 	}
 
-	for _, pduHex := range pdus {
-		sender, content, timestamp := m.decodePDU(pduHex)
-		if m.smsCallback != nil && content != "" {
-			m.smsCallback(sender, content, timestamp)
-		}
+	entries := parseIndexedCMGLPDUs(resp)
+	if len(entries) == 0 {
+		return
 	}
 
-	// 删除所有短信
-	_ = m.SMSDeleteAll()
+	cb := m.getSMSCallback()
+	pendingSlots := make(map[string][]string)
+	toDelete := make([]string, 0, len(entries))
+
+	for _, entry := range entries {
+		sender, content, timestamp, concat := m.decodePDUWithMeta(entry.pduHex)
+		if concat.IsConcat {
+			key := fmt.Sprintf("%s_%d_%d", sender, concat.Ref, concat.Total)
+			pendingSlots[key] = append(pendingSlots[key], entry.index)
+			if content == "" {
+				continue
+			}
+			if cb != nil {
+				cb(sender, content, timestamp)
+			}
+			toDelete = append(toDelete, pendingSlots[key]...)
+			delete(pendingSlots, key)
+			continue
+		}
+		if cb != nil && content != "" {
+			cb(sender, content, timestamp)
+		}
+		toDelete = append(toDelete, entry.index)
+	}
+
+	for _, idx := range toDelete {
+		_, _ = m.ExecuteAT("AT+CMGD="+idx, 3*time.Second)
+	}
 }
 
 // DeleteSMS 删除指定索引的短信

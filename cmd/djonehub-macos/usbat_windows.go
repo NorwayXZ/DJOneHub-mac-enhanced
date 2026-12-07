@@ -320,8 +320,12 @@ func (u *usbAT) Command(cmd string, timeout time.Duration) (string, error) {
 	}
 	deadline := time.Now().Add(timeout)
 	var chunks []string
-	for time.Now().Before(deadline) {
-		data, err := u.bulkReadLocked(min(time.Until(deadline), 900*time.Millisecond))
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		data, err := u.bulkReadLocked(min(remaining, 900*time.Millisecond))
 		if err != nil {
 			if errors.Is(err, errUSBTimeout) {
 				continue
@@ -339,7 +343,7 @@ func (u *usbAT) Command(cmd string, timeout time.Duration) (string, error) {
 	if len(chunks) == 0 {
 		return "", errors.New("USB AT command timed out without response")
 	}
-	return normalizeATResponse(strings.Join(chunks, "")), nil
+	return normalizeATResponse(strings.Join(chunks, "")), errors.New("USB AT command timed out before completion")
 }
 
 // CommandWithPrompt executes an AT command that enters an interactive input
@@ -370,8 +374,12 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 	deadline := time.Now().Add(timeout)
 	var response strings.Builder
 	promptReceived := false
-	for time.Now().Before(deadline) {
-		data, err := u.bulkReadLocked(min(time.Until(deadline), 900*time.Millisecond))
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		data, err := u.bulkReadLocked(min(remaining, 900*time.Millisecond))
 		if err != nil {
 			if errors.Is(err, errUSBTimeout) {
 				continue
@@ -390,7 +398,11 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 			if !atResponseHasPrompt(joined) {
 				continue
 			}
-			if err := u.bulkWriteLocked(followUp, time.Until(deadline)); err != nil {
+			writeRemaining := time.Until(deadline)
+			if writeRemaining <= 0 {
+				break
+			}
+			if err := u.bulkWriteLocked(followUp, writeRemaining); err != nil {
 				return normalizeATResponse(joined), err
 			}
 			promptReceived = true
@@ -411,9 +423,14 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 
 var errUSBTimeout = errors.New("usb timeout")
 
+const (
+	usbATMaxDrainReads   = 12
+	usbATDrainReadWindow = 12 * time.Millisecond
+)
+
 func (u *usbAT) drainLocked() {
-	for {
-		if _, err := u.bulkReadLocked(80 * time.Millisecond); err != nil {
+	for i := 0; i < usbATMaxDrainReads; i++ {
+		if _, err := u.bulkReadLocked(usbATDrainReadWindow); err != nil {
 			return
 		}
 	}

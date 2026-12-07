@@ -116,9 +116,9 @@ func TestESIMPageOfStoppedModuleShowsSavedProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	get := func() (int, map[string]any) {
+	get := func(id string) (int, map[string]any) {
 		r := httptest.NewRequest("GET", "/api/esim", nil)
-		r.Header.Set(moduleHeader, "m1")
+		r.Header.Set(moduleHeader, id)
 		w := httptest.NewRecorder()
 		if !c.route(w, r) {
 			t.Fatal("eSIM request for a stopped module was not answered")
@@ -127,12 +127,16 @@ func TestESIMPageOfStoppedModuleShowsSavedProfiles(t *testing.T) {
 		_ = json.Unmarshal(w.Body.Bytes(), &body)
 		return w.Code, body
 	}
-	if code, body := get(); code != 503 || !strings.Contains(fmt.Sprint(body["error"]), "没有连接") {
+	if code, _ := get("../../etc"); code != 400 {
+		t.Fatalf("path traversal module id: got %d, want 400", code)
+	}
+	const modID = "slot-03100000"
+	if code, body := get(modID); code != 503 || !strings.Contains(fmt.Sprint(body["error"]), "没有连接") {
 		t.Fatalf("no saved copy: %d %v", code, body)
 	}
-	_ = os.MkdirAll(filepath.Join(dir, "modules", "m1"), 0700)
-	_ = os.WriteFile(filepath.Join(dir, "modules", "m1", "esim-overview.json"), []byte(`{"profiles":[{"eid":"1","profiles":[{"iccid":"8985","name":"A"}]}]}`), 0600)
-	code, body := get()
+	_ = os.MkdirAll(filepath.Join(dir, "modules", modID), 0700)
+	_ = os.WriteFile(filepath.Join(dir, "modules", modID, "esim-overview.json"), []byte(`{"profiles":[{"eid":"1","profiles":[{"iccid":"8985","name":"A"}]}]}`), 0600)
+	code, body := get(modID)
 	if code != 200 || body["profiles"] == nil || !strings.Contains(fmt.Sprint(body["offline"]), "没有连接") {
 		t.Fatalf("saved copy: %d %v", code, body)
 	}

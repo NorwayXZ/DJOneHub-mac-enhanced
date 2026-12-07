@@ -191,16 +191,19 @@ type fleetController struct {
 	dirty  bool
 	// reconnects: when each module came back on USB, for the checkup.
 	reconnects map[string][]time.Time
-	reconciled bool
-	retryAt    map[string]time.Time
-	paused     bool
-	lastError  string
+	reconciled    bool
+	retryAt       map[string]time.Time
+	paused        bool
+	pauseTimer    *time.Timer
+	lastError     string
+	reconcileWake chan struct{}
 	// The module with a call in progress, from the last call status sweep,
 	// and the App's audio host registration replayed to every worker.
-	callOwner     string
-	callOwnerAt   time.Time
-	audioHostBody []byte
-	audioHostSent map[string]string
+	callOwner        string
+	callOwnerAt      time.Time
+	audioHostBody    []byte
+	audioHostSent    map[string]string
+	audioHostReplayMu sync.Mutex
 }
 
 // fleetInventoryFailLimit is about a minute of consecutive failed listings.
@@ -212,7 +215,7 @@ func newFleetController(path string, inventory fleetInventoryFunc, start fleetSt
 		return nil, err
 	}
 	sortFleetBindings(&r)
-	return &fleetController{registry: r, path: path, inventory: inventory, start: start, devices: map[string]fleetDevice{}, approved: map[string]string{}, workers: map[string]fleetProcess{}, workerSessions: map[string]string{}, errors: map[string]string{}, retryAt: map[string]time.Time{}, probes: map[string]*fleetProbeState{}, reconnects: map[string][]time.Time{}}, nil
+	return &fleetController{registry: r, path: path, inventory: inventory, start: start, devices: map[string]fleetDevice{}, approved: map[string]string{}, workers: map[string]fleetProcess{}, workerSessions: map[string]string{}, errors: map[string]string{}, retryAt: map[string]time.Time{}, probes: map[string]*fleetProbeState{}, reconnects: map[string][]time.Time{}, reconcileWake: make(chan struct{}, 1)}, nil
 }
 func (c *fleetController) reconcile() {
 	c.reconcileMu.Lock()
@@ -527,8 +530,14 @@ func (c *fleetController) runProbe(d fleetDevice, p *fleetProbeState) {
 	} else {
 		p.result, p.done = result, true
 	}
+	wake := c.reconcileWake
 	c.mu.Unlock()
-	go c.reconcile()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // dropStalePositionsLocked forgets bindings that were only ever a USB

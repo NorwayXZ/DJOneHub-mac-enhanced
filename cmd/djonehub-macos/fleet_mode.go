@@ -130,30 +130,36 @@ func requestedModuleMode(w http.ResponseWriter, r *http.Request) (bool, bool) {
 	}
 	return body.Enabled, true
 }
-func finishModuleModeChange(w http.ResponseWriter, enabled bool) {
+func finishModuleModeChange(w http.ResponseWriter, enabled bool) bool {
 	if err := persistModuleMode(enabled); err != nil {
 		writeError(w, 500, err.Error())
-		return
+		return false
 	}
 	if err := restartBackendService(); err != nil {
 		writeError(w, 500, "模式配置已保存，后台重启未成功，请重新启动服务")
-		return
+		return false
 	}
 	writeJSON(w, 200, map[string]bool{"restarting": true})
+	return true
 }
 
 // restartBackendService has launchd restart this service a second from now,
-// after the current request has been answered.
+// after the current request has been answered. It waits for bootout to finish
+// before bootstrapping so launchd does not race and fail with error 5.
 func restartBackendService() error {
 	home, _ := os.UserHomeDir()
 	uid := os.Getuid()
 	target := "gui/" + strconv.Itoa(uid)
+	svc := target + "/com.jamie.djonehub"
 	agent := filepath.Join(home, "Library/LaunchAgents/com.jamie.djonehub.plist")
 	quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "'\"'\"'") + "'" }
 	label := fmt.Sprintf("com.jamie.djonehub-mode-switch.%d", os.Getpid())
 	// launchd reruns a submitted job whenever it exits, so the job removes
 	// itself; otherwise the service would be restarted every ten seconds.
-	script := "sleep 1; /bin/launchctl bootout " + target + "/com.jamie.djonehub >/dev/null 2>&1; sleep 1; /bin/launchctl bootstrap " + target + " " + quote(agent) + "; /bin/launchctl remove " + label
+	script := "sleep 1; /bin/launchctl bootout " + svc + " >/dev/null 2>&1; " +
+		"i=0; while [ $i -lt 30 ] && /bin/launchctl print " + svc + " >/dev/null 2>&1; do sleep 0.5; i=$((i+1)); done; " +
+		"j=0; while [ $j -lt 10 ]; do /bin/launchctl bootstrap " + target + " " + quote(agent) + " >/dev/null 2>&1 && break; sleep 0.5; j=$((j+1)); done" +
+		"; /bin/launchctl remove " + label
 	command := exec.Command("/bin/launchctl", "submit", "-l", label, "--", "/bin/sh", "-c", script)
 	return command.Run()
 }
@@ -212,5 +218,7 @@ func (a *app) moduleModeChange(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, err.Error())
 		return
 	}
-	finishModuleModeChange(w, enabled)
+	if !finishModuleModeChange(w, enabled) {
+		a.endUpdateLease()
+	}
 }
