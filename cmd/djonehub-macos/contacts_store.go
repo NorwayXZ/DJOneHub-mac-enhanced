@@ -64,7 +64,7 @@ func contactsAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		err := withSharedFileLock(path, func() error {
 			b, _ := json.MarshalIndent(clean, "", "  ")
-			return os.WriteFile(path, b, 0600)
+			return writeFileAtomic(path, b, 0600)
 		})
 		if err != nil {
 			writeError(w, 500, err.Error())

@@ -12,15 +12,14 @@ import (
 // moves on manual probes) and a silent carrier-side IP change is noticed.
 const proxyExitWatchInterval = 5 * time.Minute
 
-// The watch runs all day, so it asks one plain-HTTP echo service (about 1 KB
-// a check) instead of the parallel HTTPS probe (about 100 KB). The service
-// that found the current IP goes first: behind carrier NAT another one may
-// see a different address.
+// The watch runs all day and asks one HTTPS echo service at a time (avoiding
+// transparent plain-HTTP proxy spoofing). The service that found the current
+// IP goes first: behind carrier NAT another one may see a different address.
 var proxyExitWatchProviders = []proxyExitProvider{
-	{"http://ip.3322.net", "ip.3322.net", ""},
-	{"http://ddns.oray.com/checkip", "ddns.oray.com", "Current IP Address:"},
-	{"http://myip.ipip.net", "myip.ipip.net", "当前 IP："},
-	{"http://ifconfig.me/ip", "ifconfig.me", ""},
+	{"https://ip.3322.net", "ip.3322.net", ""},
+	{"https://ddns.oray.com/checkip", "ddns.oray.com", "Current IP Address:"},
+	{"https://myip.ipip.net", "myip.ipip.net", "当前 IP："},
+	{"https://ifconfig.me/ip", "ifconfig.me", ""},
 }
 
 // exitProviderTimeout bounds one echo service, so a site the carrier's exit

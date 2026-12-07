@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,11 +19,229 @@ import (
 // over the Mac's default route so it costs no cellular data; it only reveals
 // that this Mac asked about the IP.
 const (
-	fraudLookupURL   = "https://scamalytics.com/ip/"
-	fraudRefreshAge  = 12 * time.Hour
-	fraudLookupGap   = 2 * time.Second
-	fraudBackfillMax = 30
+	fraudLookupURL       = "https://scamalytics.com/ip/"
+	fraudRefreshAge      = 12 * time.Hour
+	fraudLookupGap       = 2 * time.Second
+	fraudBackfillMax     = 30
+	maxFraudCacheEntries = 2000
 )
+
+var (
+	lookupFraudScoreFn = lookupFraudScore
+	lookupIPQSFn       = lookupIPQS
+)
+
+type fraudBackoff struct {
+	mu       sync.Mutex
+	failures int
+	nextTry  time.Time
+	base     time.Duration
+	maxWait  time.Duration
+}
+
+var (
+	scamBackoff = fraudBackoff{base: 15 * time.Minute, maxWait: 6 * time.Hour}
+	ipqsBackoff = fraudBackoff{base: 15 * time.Minute, maxWait: 12 * time.Hour}
+)
+
+func (b *fraudBackoff) inCooldown(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return !b.nextTry.IsZero() && now.Before(b.nextTry)
+}
+
+func (b *fraudBackoff) recordFailure(now time.Time, longCooldown bool) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failures++
+	wait := b.base
+	if wait <= 0 {
+		wait = 15 * time.Minute
+	}
+	maxWait := b.maxWait
+	if maxWait < wait {
+		maxWait = 6 * time.Hour
+	}
+	for i := 1; i < b.failures && wait < maxWait; i++ {
+		wait *= 2
+	}
+	if longCooldown && wait < 6*time.Hour {
+		wait = 6 * time.Hour
+	}
+	if wait > maxWait {
+		wait = maxWait
+	}
+	b.nextTry = now.Add(wait)
+	return wait
+}
+
+func (b *fraudBackoff) reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.failures = 0
+	b.nextTry = time.Time{}
+}
+
+func isIPQSQuotaOrAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"http 401", "http 402", "http 403", "http 429",
+		"quota", "credit", "exceeded", "limit", "invalid", "suspended", "unauthorized", "key",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// Cross-module shared fraud score cache so multiple modules landing on the same
+// carrier CGNAT IP reuse fresh scores instead of re-billing IPQS.
+type fraudCacheEntry struct {
+	FraudScore   *int     `json:"fraud_score,omitempty"`
+	FraudRisk    string   `json:"fraud_risk,omitempty"`
+	FraudChecked string   `json:"fraud_checked,omitempty"`
+	IPQSScore    *int     `json:"ipqs_score,omitempty"`
+	IPQSFlags    []string `json:"ipqs_flags,omitempty"`
+	IPQSChecked  string   `json:"ipqs_checked,omitempty"`
+	UpdatedAt    string   `json:"updated_at,omitempty"`
+}
+
+type fraudCacheFile struct {
+	IPs map[string]fraudCacheEntry `json:"ips"`
+}
+
+var fraudCacheStore = settingsFile[fraudCacheFile]{name: "fraud-score-cache.json"}
+
+func lookupCachedFraud(ip string, now time.Time) (int, string, string, bool) {
+	if ip == "" {
+		return 0, "", "", false
+	}
+	var (
+		score   int
+		risk    string
+		checked string
+		ok      bool
+	)
+	fraudCacheStore.read(func(f fraudCacheFile) {
+		e, found := f.IPs[ip]
+		if !found || e.FraudScore == nil {
+			return
+		}
+		ts, err := time.Parse(time.RFC3339, e.FraudChecked)
+		if err != nil || now.Sub(ts) >= fraudRefreshAge {
+			return
+		}
+		score, risk, checked, ok = *e.FraudScore, e.FraudRisk, e.FraudChecked, true
+	})
+	return score, risk, checked, ok
+}
+
+func lookupCachedIPQS(ip string, now time.Time) (int, []string, string, bool) {
+	if ip == "" {
+		return 0, nil, "", false
+	}
+	var (
+		score   int
+		flags   []string
+		checked string
+		ok      bool
+	)
+	fraudCacheStore.read(func(f fraudCacheFile) {
+		e, found := f.IPs[ip]
+		if !found || e.IPQSScore == nil {
+			return
+		}
+		ts, err := time.Parse(time.RFC3339, e.IPQSChecked)
+		if err != nil || now.Sub(ts) >= ipqsRefreshAge {
+			return
+		}
+		score, checked, ok = *e.IPQSScore, e.IPQSChecked, true
+		if len(e.IPQSFlags) > 0 {
+			flags = append([]string(nil), e.IPQSFlags...)
+		}
+	})
+	return score, flags, checked, ok
+}
+
+func pruneFraudCache(f *fraudCacheFile) {
+	if len(f.IPs) <= maxFraudCacheEntries {
+		return
+	}
+	type pair struct {
+		ip string
+		at string
+	}
+	items := make([]pair, 0, len(f.IPs))
+	for ip, e := range f.IPs {
+		items = append(items, pair{ip: ip, at: e.UpdatedAt})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].at < items[j].at })
+	excess := len(items) - maxFraudCacheEntries
+	for i := 0; i < excess; i++ {
+		delete(f.IPs, items[i].ip)
+	}
+}
+
+func saveCachedFraud(ip string, score int, risk, checked string) {
+	if ip == "" {
+		return
+	}
+	_ = fraudCacheStore.update(func(f *fraudCacheFile) {
+		if f.IPs == nil {
+			f.IPs = map[string]fraudCacheEntry{}
+		}
+		e := f.IPs[ip]
+		s := score
+		e.FraudScore, e.FraudRisk, e.FraudChecked = &s, risk, checked
+		e.UpdatedAt = checked
+		f.IPs[ip] = e
+		pruneFraudCache(f)
+	})
+}
+
+func saveCachedIPQS(ip string, score int, flags []string, checked string) {
+	if ip == "" {
+		return
+	}
+	clonedFlags := append([]string(nil), flags...)
+	_ = fraudCacheStore.update(func(f *fraudCacheFile) {
+		if f.IPs == nil {
+			f.IPs = map[string]fraudCacheEntry{}
+		}
+		e := f.IPs[ip]
+		s := score
+		e.IPQSScore, e.IPQSFlags, e.IPQSChecked = &s, clonedFlags, checked
+		e.UpdatedAt = checked
+		f.IPs[ip] = e
+		pruneFraudCache(f)
+	})
+}
+
+func (p *cellularProxy) applyCachedFraudScores(ip string) {
+	if ip == "" {
+		return
+	}
+	now := time.Now()
+	sScore, sRisk, sChecked, hasScam := lookupCachedFraud(ip, now)
+	iScore, iFlags, iChecked, hasIPQS := lookupCachedIPQS(ip, now)
+	if !hasScam && !hasIPQS {
+		return
+	}
+	p.storeVisit(ip, func(v *proxyIPVisit) {
+		if hasScam && v.FraudScore == nil {
+			s := sScore
+			v.FraudScore, v.FraudRisk, v.FraudChecked = &s, sRisk, sChecked
+		}
+		if hasIPQS && v.IPQSScore == nil {
+			s := iScore
+			v.IPQSScore, v.IPQSFlags, v.IPQSChecked = &s, append([]string(nil), iFlags...), iChecked
+		}
+	})
+}
 
 var (
 	reFraudScore = regexp.MustCompile(`"score"\s*:\s*"(\d{1,3})"`)
@@ -178,31 +398,58 @@ func (p *cellularProxy) fillFraudScores(ctx context.Context) {
 		}
 	}
 	for _, ip := range scam {
-		if !pause() {
-			return
-		}
-		score, risk, err := lookupFraudScore(ctx, ip)
-		if err != nil {
-			log.Printf("fraud score lookup for %s failed: %v", ip, err)
+		now := time.Now()
+		if score, risk, checked, ok := lookupCachedFraud(ip, now); ok {
+			store(ip, func(v *proxyIPVisit) { s := score; v.FraudScore, v.FraudRisk, v.FraudChecked = &s, risk, checked })
 			continue
 		}
-		checked := time.Now().UTC().Format(time.RFC3339)
-		store(ip, func(v *proxyIPVisit) { s := score; v.FraudScore, v.FraudRisk, v.FraudChecked = &s, risk, checked })
-	}
-	for _, ip := range viaIPQS {
+		if scamBackoff.inCooldown(now) {
+			break
+		}
 		if !pause() {
 			return
 		}
-		r, err := lookupIPQS(ctx, key, ip)
+		score, risk, err := lookupFraudScoreFn(ctx, ip)
 		if err != nil {
-			log.Printf("IPQS lookup for %s failed: %v", ip, err)
+			wait := scamBackoff.recordFailure(time.Now(), false)
+			logQuietly("fraud-scam", "fraud score lookup for %s failed: %v (backing off %s)", ip, err, wait)
+			// Stop backfilling on block/error instead of retrying every history IP.
+			break
+		}
+		scamBackoff.reset()
+		checked := time.Now().UTC().Format(time.RFC3339)
+		store(ip, func(v *proxyIPVisit) { s := score; v.FraudScore, v.FraudRisk, v.FraudChecked = &s, risk, checked })
+		saveCachedFraud(ip, score, risk, checked)
+	}
+	for _, ip := range viaIPQS {
+		now := time.Now()
+		if score, flags, checked, ok := lookupCachedIPQS(ip, now); ok {
+			store(ip, func(v *proxyIPVisit) {
+				s := score
+				v.IPQSScore, v.IPQSFlags, v.IPQSChecked = &s, append([]string(nil), flags...), checked
+			})
+			continue
+		}
+		if ipqsBackoff.inCooldown(now) {
+			return
+		}
+		if !pause() {
+			return
+		}
+		r, err := lookupIPQSFn(ctx, key, ip)
+		if err != nil {
+			wait := ipqsBackoff.recordFailure(time.Now(), isIPQSQuotaOrAuthError(err))
+			logQuietly("fraud-ipqs", "IPQS lookup for %s failed: %v (backing off %s)", ip, err, wait)
 			// Out of credits or a revoked key fails every lookup the same way.
 			return
 		}
+		ipqsBackoff.reset()
 		checked := time.Now().UTC().Format(time.RFC3339)
+		flags := r.flags()
 		store(ip, func(v *proxyIPVisit) {
 			s := r.FraudScore
-			v.IPQSScore, v.IPQSFlags, v.IPQSChecked = &s, r.flags(), checked
+			v.IPQSScore, v.IPQSFlags, v.IPQSChecked = &s, append([]string(nil), flags...), checked
 		})
+		saveCachedIPQS(ip, r.FraudScore, flags, checked)
 	}
 }

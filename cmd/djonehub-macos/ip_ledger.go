@@ -47,7 +47,18 @@ const (
 var (
 	ipLedgerStore    = settingsFile[ipLedgerFile]{name: "ip-ledger.json"}
 	ipLedgerSeedOnce sync.Once
+	ipLedgerSeedMu   sync.Mutex
+	ipLedgerSeedDone chan struct{}
 )
+
+func waitIPLedgerSeed() {
+	ipLedgerSeedMu.Lock()
+	done := ipLedgerSeedDone
+	ipLedgerSeedMu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
 
 // ledgerCard is the current card's name, set by the module's network checks.
 var ledgerCard atomic.Value
@@ -93,22 +104,30 @@ func noteIPUse(ip, start, now string) {
 	if ip == "" || start == "" {
 		return
 	}
-	if e, ok := ipLedgerStore.get().IPs[ip]; ok {
-		for _, u := range e.Recent {
-			if u.Start == start {
-				end, _ := time.Parse(time.RFC3339, u.End)
-				at, _ := time.Parse(time.RFC3339, now)
-				if at.Sub(end) < ipLedgerRefresh {
-					return
+	skip := false
+	ipLedgerStore.read(func(f ipLedgerFile) {
+		if e, ok := f.IPs[ip]; ok {
+			for _, u := range e.Recent {
+				if u.Start == start {
+					end, _ := time.Parse(time.RFC3339, u.End)
+					at, _ := time.Parse(time.RFC3339, now)
+					if at.Sub(end) < ipLedgerRefresh {
+						skip = true
+						return
+					}
 				}
 			}
 		}
+	})
+	if skip {
+		return
 	}
 	use := ipUse{Start: start, End: now, Module: moduleLabel(), Card: currentLedgerCard()}
 	_ = ipLedgerStore.update(func(f *ipLedgerFile) {
 		seedIPLedger(f)
 		f.addUse(ip, use)
 	})
+	waitIPLedgerSeed()
 }
 
 // recordForIP: earlier uses of ip, leaving out the one that started at current.
@@ -116,26 +135,45 @@ func recordForIP(ip, current string) *ipRecord {
 	if ip == "" {
 		return nil
 	}
-	f := ipLedgerStore.get()
-	if !f.Seeded {
-		ipLedgerSeedOnce.Do(func() { go ipLedgerStore.update(seedIPLedger) })
-		return nil // unknown until the old histories are read in
-	}
-	e, ok := f.IPs[ip]
-	if !ok {
-		return &ipRecord{}
-	}
-	r := &ipRecord{First: e.First}
-	r.Uses = e.Uses
-	for i := len(e.Recent) - 1; i >= 0; i-- {
-		if e.Recent[i].Start == current {
-			r.Uses--
-			continue
+	var (
+		seeded bool
+		r      *ipRecord
+	)
+	ipLedgerStore.read(func(f ipLedgerFile) {
+		seeded = f.Seeded
+		if !seeded {
+			return
 		}
-		r.Recent = append(r.Recent, e.Recent[i]) // newest first
-	}
-	if r.Uses == 0 {
-		r.First = ""
+		e, ok := f.IPs[ip]
+		if !ok {
+			r = &ipRecord{}
+			return
+		}
+		rec := &ipRecord{First: e.First, Uses: e.Uses}
+		for i := len(e.Recent) - 1; i >= 0; i-- {
+			if e.Recent[i].Start == current {
+				rec.Uses--
+				continue
+			}
+			rec.Recent = append(rec.Recent, e.Recent[i]) // newest first
+		}
+		if rec.Uses == 0 {
+			rec.First = ""
+		}
+		r = rec
+	})
+	if !seeded {
+		ipLedgerSeedOnce.Do(func() {
+			done := make(chan struct{})
+			ipLedgerSeedMu.Lock()
+			ipLedgerSeedDone = done
+			ipLedgerSeedMu.Unlock()
+			go func() {
+				defer close(done)
+				_ = ipLedgerStore.update(seedIPLedger)
+			}()
+		})
+		return nil // unknown until the old histories are read in
 	}
 	return r
 }

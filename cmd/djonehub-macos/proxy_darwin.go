@@ -6,7 +6,13 @@ package main
 #cgo LDFLAGS: -framework IOKit -framework CoreFoundation
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <net/if.h>
+#include <net/if_media.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
 static int proxyDJIInterface(const char *name) {
  io_service_t entry = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, name));
  if (!entry) return 0;
@@ -18,6 +24,17 @@ static int proxyDJIInterface(const char *name) {
  if (v) CFRelease(v); if (p) CFRelease(p); IOObjectRelease(entry);
  return (vendor == 0x2ca3 && product == 0x4006) || (vendor == 0x2c7c && product == 0x0125);
 }
+static int djonehubIfaceMediaStatus(const char *name) {
+ int fd = socket(AF_INET, SOCK_DGRAM, 0);
+ if (fd < 0) return -1;
+ struct ifmediareq ifmr;
+ memset(&ifmr, 0, sizeof(ifmr));
+ strlcpy(ifmr.ifm_name, name, sizeof(ifmr.ifm_name));
+ int rc = ioctl(fd, SIOCGIFMEDIA, &ifmr);
+ close(fd);
+ if (rc < 0 || !(ifmr.ifm_status & IFM_AVALID)) return -1;
+ return (ifmr.ifm_status & IFM_ACTIVE) ? 1 : 0;
+}
 */
 import "C"
 
@@ -26,11 +43,57 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
+const proxyIfaceCacheTTL = 2 * time.Second
+
+var proxyIfaceCache = struct {
+	sync.Mutex
+	iface   string
+	expires time.Time
+}{}
+
+func invalidateProxyInterfaceCache() {
+	proxyIfaceCache.Lock()
+	proxyIfaceCache.iface = ""
+	proxyIfaceCache.expires = time.Time{}
+	proxyIfaceCache.Unlock()
+}
+
+func init() {
+	interfaceMediaStatusFn = func(name string) (string, bool) {
+		cname := C.CString(name)
+		rc := C.djonehubIfaceMediaStatus(cname)
+		C.free(unsafe.Pointer(cname))
+		switch rc {
+		case 1:
+			return "active", true
+		case 0:
+			return "inactive", true
+		default:
+			return "", false
+		}
+	}
+	invalidateProxyNetCachesFn = func() {
+		invalidateProxyInterfaceCache()
+		invalidateMacNetCache()
+	}
+}
+
 func proxyInterface() (string, error) {
+	now := time.Now()
+	proxyIfaceCache.Lock()
+	if proxyIfaceCache.iface != "" && now.Before(proxyIfaceCache.expires) {
+		iface := proxyIfaceCache.iface
+		proxyIfaceCache.Unlock()
+		return iface, nil
+	}
+	proxyIfaceCache.Unlock()
+
 	var found string
 	for _, item := range discoverMacNetworkInterfaces() {
 		if item.Status != "active" || net.ParseIP(item.IPv4).To4() == nil {
@@ -64,6 +127,10 @@ func proxyInterface() (string, error) {
 	if route.Interface == "" || route.Interface == found {
 		return "", errors.New("需要宽带或 Wi-Fi 作为 Mac 的默认网络，蜂窝只给代理使用")
 	}
+	proxyIfaceCache.Lock()
+	proxyIfaceCache.iface = found
+	proxyIfaceCache.expires = time.Now().Add(proxyIfaceCacheTTL)
+	proxyIfaceCache.Unlock()
 	return found, nil
 }
 
@@ -109,12 +176,17 @@ func cellularHasIPv6(iface string) bool {
 	return false
 }
 func boundInterfaceDial(ctx context.Context, iface, network, address string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	current, err := proxyInterface()
 	if err != nil || current != iface {
+		invalidateProxyNetCaches()
 		return nil, errors.New("蜂窝网卡已变化或宽带默认网络不可用")
 	}
 	i, err := net.InterfaceByName(iface)
 	if err != nil {
+		invalidateProxyNetCaches()
 		return nil, err
 	}
 	noteCellularActivity()
@@ -132,5 +204,9 @@ func boundInterfaceDial(ctx context.Context, iface, network, address string) (ne
 		}
 		return bindErr
 	}}
-	return d.DialContext(ctx, network, address)
+	conn, err := d.DialContext(ctx, network, address)
+	if err != nil && ctx.Err() == nil {
+		invalidateProxyNetCaches()
+	}
+	return conn, err
 }

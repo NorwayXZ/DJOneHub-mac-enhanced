@@ -2,7 +2,13 @@
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-VERSION=${1:-v1.2.10}
+GO_VERSION=$(sed -n 's/^const appVersion = "\(.*\)"$/\1/p' "${ROOT_DIR}/cmd/djonehub-macos/main.go" | head -n 1)
+VERSION=${1:-"v${GO_VERSION}"}
+VERSION_CLEAN=${VERSION#v}
+if [ -z "${GO_VERSION}" ] || [ "${VERSION_CLEAN}" != "${GO_VERSION}" ]; then
+  echo "Version mismatch: requested ${VERSION} != main.go appVersion (${GO_VERSION})." >&2
+  exit 1
+fi
 PACKAGE_NAME="DJOneHub-macOS-universal-${VERSION}"
 STAGE_ROOT="${ROOT_DIR}/dist/release"
 STAGE_DIR="${STAGE_ROOT}/${PACKAGE_NAME}"
@@ -137,9 +143,10 @@ if find "${STAGE_DIR}" -type f \( -name '*.ko' -o -name '*.armv7' \) | grep -q .
   exit 1
 fi
 
+SIGN_ID="${DJONEHUB_SIGN_ID:--}"
 chmod 755 "${STAGE_DIR}/djonehub" "${STAGE_DIR}/install" "${STAGE_DIR}/bin/djonehub-macos" "${STAGE_DIR}/lib/libusb-1.0.0.dylib"
-codesign --force --sign - "${STAGE_DIR}/lib/libusb-1.0.0.dylib"
-codesign --force --sign - "${STAGE_DIR}/bin/djonehub-macos"
+codesign --force --sign "${SIGN_ID}" "${STAGE_DIR}/lib/libusb-1.0.0.dylib"
+codesign --force --sign "${SIGN_ID}" "${STAGE_DIR}/bin/djonehub-macos"
 
 if otool -L "${STAGE_DIR}/bin/djonehub-macos" | grep -q '/opt/homebrew\|/usr/local\|/Cellar/'; then
   echo "Release binary still contains a package-manager dependency." >&2

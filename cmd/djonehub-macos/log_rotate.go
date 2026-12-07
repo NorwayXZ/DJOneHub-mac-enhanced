@@ -76,10 +76,11 @@ func copyLogFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
+	_ = out.Chmod(0600)
 	if _, err = io.Copy(out, in); err != nil {
 		out.Close()
 		return err

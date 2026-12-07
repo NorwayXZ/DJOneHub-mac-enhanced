@@ -50,7 +50,7 @@ func parseProxyExitReply(body, prefix string) (string, error) {
 		text = fields[0]
 	}
 	ip := net.ParseIP(text)
-	if ip == nil || ip.To4() == nil || ip.IsPrivate() || !ip.IsGlobalUnicast() {
+	if ip == nil || !isPublicIPv4(ip) {
 		return "", errors.New("invalid public IPv4 response")
 	}
 	return ip.String(), nil
@@ -61,7 +61,7 @@ func parseProxyExitReply(body, prefix string) (string, error) {
 // from the same source), its answer wins if it arrives at all; the others are
 // only a fallback for when it fails.
 func probeProxyExit(ctx context.Context, iface, preferred string) (string, string, error) {
-	ctx, cancel := context.WithTimeout(ctx, proxyExitTimeout)
+	v4Ctx, cancel := context.WithTimeout(ctx, proxyExitTimeout)
 	defer cancel()
 	type answer struct {
 		ip, source string
@@ -74,7 +74,7 @@ func probeProxyExit(ctx context.Context, iface, preferred string) (string, strin
 			waitPreferred = true
 		}
 		go func(provider proxyExitProvider) {
-			ip, err := probeProxyExitProvider(ctx, iface, provider)
+			ip, err := probeProxyExitProvider(v4Ctx, iface, provider)
 			answers <- answer{ip, provider.source, err}
 		}(provider)
 	}
@@ -100,9 +100,12 @@ func probeProxyExit(ctx context.Context, iface, preferred string) (string, strin
 		return fallback.ip, fallback.source, nil
 	}
 	// An IPv6-only bearer without NAT64 has no IPv4 exit; its IPv6 one is
-	// still the address sites see.
-	if ip, source, err := probeProxyExitIPv6(context.WithoutCancel(ctx), iface); err == nil {
-		return ip, source, nil
+	// still the address sites see. Respect parent cancellation instead of
+	// detaching ctx.
+	if ctx.Err() == nil {
+		if ip, source, err := probeProxyExitIPv6(ctx, iface); err == nil {
+			return ip, source, nil
+		}
 	}
 	return "", "", errors.New(strings.Join(failures, "; "))
 }

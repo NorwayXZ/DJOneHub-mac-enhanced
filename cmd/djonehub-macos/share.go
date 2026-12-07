@@ -101,10 +101,7 @@ func saveShareAccounts(list []shareAccount) error {
 	}
 	return withSharedFileLock(path, func() error {
 		b, _ := json.MarshalIndent(list, "", "  ")
-		if err := os.WriteFile(path, b, 0600); err != nil {
-			return err
-		}
-		return os.Chmod(path, 0600)
+		return writeFileAtomic(path, b, 0600)
 	})
 }
 
@@ -183,23 +180,25 @@ func updateShareUsage(fn func(map[string]shareUsage)) error {
 		usage := readShareUsage()
 		fn(usage)
 		b, _ := json.Marshal(usage)
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, b, 0600); err != nil {
-			return err
-		}
-		return os.Rename(tmp, path)
+		return writeFileAtomic(path, b, 0600)
 	})
 }
 
 // ---- metering in this process ----------------------------------------------
 
+var shareFlushMu sync.Mutex
+
 var shareMeter struct {
 	sync.Mutex
-	pending  map[string]int64
-	used     map[string]int64 // last flushed totals, for quota checks
-	blocked  map[string]*atomic.Bool
-	started  bool
-	moduleID string
+	pending    map[string]int64
+	used       map[string]int64 // last flushed totals, for quota checks
+	usedLoaded map[string]bool  // whether used[id] has been seeded from disk
+	quotas     map[string]int64 // cached QuotaBytes per account ID
+	blocked    map[string]*atomic.Bool
+	started    bool
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	moduleID   string
 }
 
 func shareBlockFlag(id string) *atomic.Bool {
@@ -216,18 +215,81 @@ func shareBlockFlag(id string) *atomic.Bool {
 	return f
 }
 
+// preloadShareMeter seeds shareMeter.used and shareMeter.quotas from disk so
+// traffic counted right after a restart enforces remaining quotas immediately.
+func preloadShareMeter() {
+	accounts := loadShareAccounts()
+	usage := readShareUsage()
+	now := time.Now()
+	shareMeter.Lock()
+	if shareMeter.used == nil {
+		shareMeter.used = map[string]int64{}
+	}
+	if shareMeter.usedLoaded == nil {
+		shareMeter.usedLoaded = map[string]bool{}
+	}
+	if shareMeter.quotas == nil {
+		shareMeter.quotas = map[string]int64{}
+	}
+	for _, a := range accounts {
+		shareMeter.quotas[a.ID] = a.QuotaBytes
+		if !shareMeter.usedLoaded[a.ID] {
+			shareMeter.used[a.ID] = currentUsage(a, usage[a.ID], now).Used
+			shareMeter.usedLoaded[a.ID] = true
+		}
+	}
+	shareMeter.Unlock()
+}
+
+// shareRegisterAccount ensures the hot-path quota cache and persisted usage
+// baseline are populated for a friend account before its meteredConn starts.
+func shareRegisterAccount(a shareAccount) {
+	shareMeter.Lock()
+	if shareMeter.quotas == nil {
+		shareMeter.quotas = map[string]int64{}
+	}
+	if shareMeter.used == nil {
+		shareMeter.used = map[string]int64{}
+	}
+	if shareMeter.usedLoaded == nil {
+		shareMeter.usedLoaded = map[string]bool{}
+	}
+	shareMeter.quotas[a.ID] = a.QuotaBytes
+	needLoad := !shareMeter.usedLoaded[a.ID]
+	shareMeter.Unlock()
+	if needLoad {
+		diskUsed := currentUsage(a, readShareUsage()[a.ID], time.Now()).Used
+		shareMeter.Lock()
+		if !shareMeter.usedLoaded[a.ID] {
+			shareMeter.used[a.ID] = diskUsed
+			shareMeter.usedLoaded[a.ID] = true
+		}
+		shareMeter.Unlock()
+	}
+}
+
 func shareAdd(id string, n int) {
+	var block *atomic.Bool
 	shareMeter.Lock()
 	if shareMeter.pending == nil {
 		shareMeter.pending = map[string]int64{}
 	}
 	shareMeter.pending[id] += int64(n)
 	used := shareMeter.used[id] + shareMeter.pending[id]
-	shareMeter.Unlock()
-	for _, a := range loadShareAccounts() {
-		if a.ID == id && a.QuotaBytes > 0 && used >= a.QuotaBytes {
-			shareBlockFlag(id).Store(true)
+	quota := shareMeter.quotas[id]
+	if quota > 0 && used >= quota {
+		if shareMeter.blocked == nil {
+			shareMeter.blocked = map[string]*atomic.Bool{}
 		}
+		block = shareMeter.blocked[id]
+		if block == nil {
+			block = &atomic.Bool{}
+			shareMeter.blocked[id] = block
+		}
+	}
+	shareMeter.Unlock()
+	if block != nil {
+		block.Store(true)
 	}
 }
 
@@ -252,10 +314,25 @@ func shareAllowed(a shareAccount, moduleID string, now time.Time) (bool, string)
 	}
 	if a.QuotaBytes > 0 {
 		shareMeter.Lock()
-		used := shareMeter.used[a.ID] + shareMeter.pending[a.ID]
+		loaded := shareMeter.usedLoaded[a.ID]
+		pending := shareMeter.pending[a.ID]
+		used := shareMeter.used[a.ID] + pending
 		shareMeter.Unlock()
-		if used == 0 {
-			used = currentUsage(a, readShareUsage()[a.ID], now).Used
+		if !loaded {
+			diskUsed := currentUsage(a, readShareUsage()[a.ID], now).Used
+			shareMeter.Lock()
+			if shareMeter.used == nil {
+				shareMeter.used = map[string]int64{}
+			}
+			if shareMeter.usedLoaded == nil {
+				shareMeter.usedLoaded = map[string]bool{}
+			}
+			if !shareMeter.usedLoaded[a.ID] {
+				shareMeter.used[a.ID] = diskUsed
+				shareMeter.usedLoaded[a.ID] = true
+			}
+			used = shareMeter.used[a.ID] + shareMeter.pending[a.ID]
+			shareMeter.Unlock()
 		}
 		if used >= a.QuotaBytes {
 			return false, "流量已用完"
@@ -266,36 +343,104 @@ func shareAllowed(a shareAccount, moduleID string, now time.Time) (bool, string)
 
 // startShareMeter flushes counted traffic to the shared usage file.
 func startShareMeter(moduleID string) {
+	preloadShareMeter()
 	shareMeter.Lock()
+	shareMeter.moduleID = moduleID
 	if shareMeter.started {
 		shareMeter.Unlock()
 		return
 	}
-	shareMeter.started, shareMeter.moduleID = true, moduleID
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	shareMeter.started = true
+	shareMeter.stopCh = stopCh
+	shareMeter.doneCh = doneCh
 	shareMeter.Unlock()
 	go func() {
-		for range time.Tick(shareFlushEvery) {
-			flushShareMeter()
+		defer close(doneCh)
+		ticker := time.NewTicker(shareFlushEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				flushShareMeter()
+			}
 		}
 	}()
 }
 
-func flushShareMeter() {
+// stopShareMeter stops the periodic share-meter flusher and waits for it to
+// exit (used in tests before restoring fleetStateRoot).
+func stopShareMeter() {
 	shareMeter.Lock()
-	pending := shareMeter.pending
-	shareMeter.pending = map[string]int64{}
-	module := shareMeter.moduleID
-	shareMeter.Unlock()
-	accounts := loadShareAccounts()
-	if len(accounts) == 0 {
+	if !shareMeter.started {
+		shareMeter.Unlock()
 		return
 	}
+	stopCh := shareMeter.stopCh
+	doneCh := shareMeter.doneCh
+	shareMeter.started = false
+	shareMeter.stopCh = nil
+	shareMeter.doneCh = nil
+	shareMeter.Unlock()
+	close(stopCh)
+	<-doneCh
+}
+
+func flushShareMeter() {
+	shareFlushMu.Lock()
+	defer shareFlushMu.Unlock()
+
+	// Snapshot pending counts WITHOUT zeroing shareMeter.pending yet, so
+	// concurrent quota checks never undercount while the disk write runs.
+	shareMeter.Lock()
+	flushing := make(map[string]int64, len(shareMeter.pending))
+	for id, n := range shareMeter.pending {
+		if n > 0 {
+			flushing[id] = n
+		}
+	}
+	module := shareMeter.moduleID
+	shareMeter.Unlock()
+
+	accounts := loadShareAccounts()
+	seen := make(map[string]bool, len(accounts))
+	quotas := make(map[string]int64, len(accounts))
+	for _, a := range accounts {
+		seen[a.ID] = true
+		quotas[a.ID] = a.QuotaBytes
+	}
+
+	if len(accounts) == 0 {
+		shareMeter.Lock()
+		shareMeter.quotas = map[string]int64{}
+		shareMeter.used = map[string]int64{}
+		shareMeter.usedLoaded = map[string]bool{}
+		for id, n := range flushing {
+			shareMeter.pending[id] -= n
+			if shareMeter.pending[id] <= 0 {
+				delete(shareMeter.pending, id)
+			}
+		}
+		var flags []*atomic.Bool
+		for _, f := range shareMeter.blocked {
+			flags = append(flags, f)
+		}
+		shareMeter.Unlock()
+		for _, f := range flags {
+			f.Store(true)
+		}
+		return
+	}
+
 	now := time.Now()
 	totals := map[string]int64{}
 	err := updateShareUsage(func(usage map[string]shareUsage) {
 		for _, a := range accounts {
 			u := currentUsage(a, usage[a.ID], now)
-			if n := pending[a.ID]; n > 0 {
+			if n := flushing[a.ID]; n > 0 {
 				u.Used += n
 				u.LastSeen = now
 				if module != "" {
@@ -309,20 +454,38 @@ func flushShareMeter() {
 			totals[a.ID] = u.Used
 		}
 	})
-	shareMeter.Lock()
 	if err != nil {
-		// Keep the counts for the next try.
-		for id, n := range pending {
-			shareMeter.pending[id] += n
-		}
-		shareMeter.Unlock()
+		// Pending counts were never cleared, so the next flush will retry them.
 		return
 	}
+
+	shareMeter.Lock()
 	shareMeter.used = totals
+	shareMeter.usedLoaded = make(map[string]bool, len(totals))
+	for id := range totals {
+		shareMeter.usedLoaded[id] = true
+	}
+	shareMeter.quotas = quotas
+	for id, n := range flushing {
+		shareMeter.pending[id] -= n
+		if shareMeter.pending[id] <= 0 {
+			delete(shareMeter.pending, id)
+		}
+	}
+	var removedFlags []*atomic.Bool
+	for id, f := range shareMeter.blocked {
+		if !seen[id] {
+			removedFlags = append(removedFlags, f)
+		}
+	}
 	shareMeter.Unlock()
+
+	for _, f := range removedFlags {
+		f.Store(true)
+	}
 	for _, a := range accounts {
 		over := a.QuotaBytes > 0 && totals[a.ID] >= a.QuotaBytes
-		ok, _ := shareAllowed(a, "", now)
+		ok, _ := shareAllowed(a, module, now)
 		shareBlockFlag(a.ID).Store(over || !ok)
 	}
 }

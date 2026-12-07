@@ -98,7 +98,7 @@
   const pad = (n) => String(n).padStart(2, "0");
   function dateTime(v, withSeconds) {
     const d = v instanceof Date ? v : parseDate(v);
-    if (!d) return v || "";
+    if (!d) return esc(v || "");
     const now = new Date();
     const date = (d.getFullYear() === now.getFullYear() ? "" : d.getFullYear() + "年") + (d.getMonth() + 1) + "月" + d.getDate() + "日";
     return date + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + (withSeconds ? ":" + pad(d.getSeconds()) : "");

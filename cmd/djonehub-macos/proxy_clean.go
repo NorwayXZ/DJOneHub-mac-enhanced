@@ -46,23 +46,81 @@ func (p *cellularProxy) cleanVerdict(ctx context.Context, ip string) (label stri
 	ctx, cancel := context.WithTimeout(ctx, cleanLookupTimeout)
 	defer cancel()
 	ipqsLimit, scamLimit := cleanIP.get().limits()
-	checked := time.Now().UTC().Format(time.RFC3339)
+	now := time.Now()
+	checked := now.UTC().Format(time.RFC3339)
 	if key := ipqs.apiKey(); key != "" {
-		r, err := lookupIPQS(ctx, key, ip)
+		// Reuse a fresh local or cross-module cached IPQS score before billing again.
+		p.mu.Lock()
+		known := knownIPQS(p.state.History, ip)
+		var localScore int
+		var localFlags []string
+		var localChecked string
+		localFresh := false
+		if known != nil && known.IPQSScore != nil {
+			if ts, err := time.Parse(time.RFC3339, known.IPQSChecked); err == nil && now.Sub(ts) < ipqsRefreshAge {
+				localScore = *known.IPQSScore
+				localFlags = append([]string(nil), known.IPQSFlags...)
+				localChecked = known.IPQSChecked
+				localFresh = true
+			}
+		}
+		p.mu.Unlock()
+		if localFresh {
+			p.storeVisit(ip, func(v *proxyIPVisit) {
+				s := localScore
+				v.IPQSScore, v.IPQSFlags, v.IPQSChecked = &s, append([]string(nil), localFlags...), localChecked
+			})
+			return fmt.Sprintf("IPQS %d", localScore), localScore <= ipqsLimit, nil
+		}
+		if score, flags, ts, ok := lookupCachedIPQS(ip, now); ok {
+			p.storeVisit(ip, func(v *proxyIPVisit) {
+				s := score
+				v.IPQSScore, v.IPQSFlags, v.IPQSChecked = &s, append([]string(nil), flags...), ts
+			})
+			return fmt.Sprintf("IPQS %d", score), score <= ipqsLimit, nil
+		}
+		r, err := lookupIPQSFn(ctx, key, ip)
 		if err != nil {
+			ipqsBackoff.recordFailure(time.Now(), isIPQSQuotaOrAuthError(err))
 			return "", false, err
 		}
+		ipqsBackoff.reset()
+		flags := r.flags()
 		p.storeVisit(ip, func(v *proxyIPVisit) {
 			s := r.FraudScore
-			v.IPQSScore, v.IPQSFlags, v.IPQSChecked = &s, r.flags(), checked
+			v.IPQSScore, v.IPQSFlags, v.IPQSChecked = &s, append([]string(nil), flags...), checked
 		})
+		saveCachedIPQS(ip, r.FraudScore, flags, checked)
 		return fmt.Sprintf("IPQS %d", r.FraudScore), r.FraudScore <= ipqsLimit, nil
 	}
-	score, risk, err := lookupFraudScore(ctx, ip)
+	p.mu.Lock()
+	known := knownFraud(p.state.History, ip)
+	var localScore int
+	var localRisk, localChecked string
+	localFresh := false
+	if known != nil && known.FraudScore != nil {
+		if ts, err := time.Parse(time.RFC3339, known.FraudChecked); err == nil && now.Sub(ts) < fraudRefreshAge {
+			localScore, localRisk, localChecked = *known.FraudScore, known.FraudRisk, known.FraudChecked
+			localFresh = true
+		}
+	}
+	p.mu.Unlock()
+	if localFresh {
+		p.storeVisit(ip, func(v *proxyIPVisit) { s := localScore; v.FraudScore, v.FraudRisk, v.FraudChecked = &s, localRisk, localChecked })
+		return fmt.Sprintf("Scamalytics %d", localScore), localScore <= scamLimit, nil
+	}
+	if score, risk, ts, ok := lookupCachedFraud(ip, now); ok {
+		p.storeVisit(ip, func(v *proxyIPVisit) { s := score; v.FraudScore, v.FraudRisk, v.FraudChecked = &s, risk, ts })
+		return fmt.Sprintf("Scamalytics %d", score), score <= scamLimit, nil
+	}
+	score, risk, err := lookupFraudScoreFn(ctx, ip)
 	if err != nil {
+		scamBackoff.recordFailure(time.Now(), false)
 		return "", false, err
 	}
+	scamBackoff.reset()
 	p.storeVisit(ip, func(v *proxyIPVisit) { s := score; v.FraudScore, v.FraudRisk, v.FraudChecked = &s, risk, checked })
+	saveCachedFraud(ip, score, risk, checked)
 	return fmt.Sprintf("Scamalytics %d", score), score <= scamLimit, nil
 }
 
