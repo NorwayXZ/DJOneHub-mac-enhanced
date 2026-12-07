@@ -17,8 +17,10 @@ import (
 // the page shows it at once while the card is read again in the background.
 
 var (
-	savedOverviewMu   sync.Mutex
-	savedOverviewLast []byte
+	savedOverviewMu         sync.Mutex
+	savedOverviewLast       []byte
+	savedOverviewRefreshMu  sync.Mutex
+	savedOverviewRefreshing bool
 )
 
 func esimOverviewCachePath() string { return moduleStatePath("esim-overview.json") }
@@ -50,10 +52,43 @@ func saveESIMOverview(overview *esim.EsimOverview) {
 	if bytes.Equal(data, savedOverviewLast) {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o700)
-	if os.WriteFile(path, data, 0o600) == nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	if writeFileAtomicPrivate(path, data) == nil {
 		savedOverviewLast = data
 	}
+}
+
+func writeFileAtomicPrivate(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 func forgetSavedESIMOverview() {
@@ -65,15 +100,63 @@ func forgetSavedESIMOverview() {
 	}
 }
 
-// refreshSavedESIMOverview reads the card and keeps the result on disk; a card
-// that is no longer an eSIM (or unreadable) drops the saved copy.
+// refreshSavedESIMOverview reads the card and keeps the result on disk; only a
+// confirmed physical SIM drops the saved copy (transient busy/timeout errors
+// keep the last known overview intact). Coalesced so concurrent callers never
+// pile up background goroutines.
 func refreshSavedESIMOverview(manager *esim.Manager) {
+	if manager == nil {
+		return
+	}
+	savedOverviewRefreshMu.Lock()
+	if savedOverviewRefreshing {
+		savedOverviewRefreshMu.Unlock()
+		return
+	}
+	savedOverviewRefreshing = true
+	savedOverviewRefreshMu.Unlock()
+	defer func() {
+		savedOverviewRefreshMu.Lock()
+		savedOverviewRefreshing = false
+		savedOverviewRefreshMu.Unlock()
+	}()
+
 	overview, err := manager.GetEsimOverview()
 	if err != nil {
-		forgetSavedESIMOverview()
+		if isPhysicalSIMESIMProbeError(err) {
+			forgetSavedESIMOverview()
+		}
 		return
 	}
 	saveESIMOverview(overview)
+}
+
+func triggerSavedESIMOverviewRefresh(manager *esim.Manager) {
+	if manager == nil {
+		return
+	}
+	savedOverviewRefreshMu.Lock()
+	if savedOverviewRefreshing {
+		savedOverviewRefreshMu.Unlock()
+		return
+	}
+	savedOverviewRefreshing = true
+	savedOverviewRefreshMu.Unlock()
+	go func() {
+		defer func() {
+			savedOverviewRefreshMu.Lock()
+			savedOverviewRefreshing = false
+			savedOverviewRefreshMu.Unlock()
+		}()
+		overview, err := manager.GetEsimOverview()
+		if err != nil {
+			if isPhysicalSIMESIMProbeError(err) {
+				forgetSavedESIMOverview()
+			}
+			return
+		}
+		saveESIMOverview(overview)
+	}()
 }
 
 // quickESIMOverview answers from memory, else from the saved copy while the
@@ -84,12 +167,14 @@ func quickESIMOverview(manager *esim.Manager) (*esim.EsimOverview, bool, error) 
 		return overview, false, nil
 	}
 	if saved := loadSavedESIMOverview(); saved != nil {
-		go refreshSavedESIMOverview(manager)
+		triggerSavedESIMOverviewRefresh(manager)
 		return saved, true, nil
 	}
 	overview, err := manager.GetEsimOverview()
 	if err == nil {
 		saveESIMOverview(overview)
+	} else if isPhysicalSIMESIMProbeError(err) {
+		forgetSavedESIMOverview()
 	}
 	return overview, false, err
 }

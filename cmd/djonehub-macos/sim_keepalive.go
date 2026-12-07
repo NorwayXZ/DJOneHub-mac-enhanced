@@ -106,10 +106,16 @@ func (a *app) runSIMKeepAlive(ctx context.Context) {
 	if a.demo {
 		return
 	}
+	// If an eSIM keep-alive switch just rebooted the module (causing a fleet
+	// worker restart), resume quickly instead of waiting the full 2m settle.
+	initialWait := 2 * time.Minute
+	if len(keepAlive.get().Returns) > 0 {
+		initialWait = 20 * time.Second
+	}
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(2 * time.Minute): // let the module settle after startup
+	case <-time.After(initialWait): // let the module settle after startup
 	}
 	ticker := time.NewTicker(keepAliveCheckEvery)
 	defer ticker.Stop()
@@ -131,7 +137,9 @@ func (a *app) keepAliveOnce(now time.Time) {
 	iccid := a.simICCID()
 	if iccid != "" {
 		_ = updatePlan(iccid, func(p *keepAlivePlan) { p.LastSeen = now.UTC().Format(time.RFC3339) })
-		if keepAlive.get().Plans[iccid].due(now) {
+		// When an eSIM keep-alive return is pending for this ICCID, let
+		// keepAliveESIM drive registration wait, forced/due send, and switch-back.
+		if !hasPendingESIMReturnFor(iccid) && keepAlive.get().Plans[iccid].due(now) {
 			if _, err := a.runKeepAlive(iccid, now); err != nil {
 				log.Printf("SIM keep-alive for %s failed: %v", shortICCID(iccid), err)
 			}
@@ -370,12 +378,13 @@ func (a *app) simKeepAliveAPI(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	body.ICCID = normICCID(body.ICCID)
 	current := a.simICCID()
 	switch body.Action {
 	case "run":
 		if body.ICCID != "" && body.ICCID != current {
 			// Another Profile on this eSIM card: switch, send, switch back.
-			if err := a.startProfileKeepAlive(body.ICCID, true); err != nil {
+			if err := a.startProfileKeepAlive(body.ICCID, true, true); err != nil {
 				writeError(w, 409, err.Error())
 				return
 			}

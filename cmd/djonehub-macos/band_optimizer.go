@@ -338,7 +338,7 @@ func (b *bandOptimizer) saveLocked() {
 	data, _ := json.MarshalIndent(b.profiles, "", "  ")
 	err := os.MkdirAll(filepath.Dir(b.path), 0700)
 	if err == nil {
-		err = os.WriteFile(b.path, data, 0600)
+		err = writeFileAtomicPrivate(b.path, data)
 	}
 	if err != nil {
 		log.Printf("band profiles not saved: %v", err)
@@ -655,9 +655,11 @@ func (a *app) runBandOptimizer(saveData bool) {
 		chosen = 0
 	}
 	b.mu.Lock()
-	b.profiles.Cards[iccid] = bandCardProfile{Band: chosen, Best: chosen, TestedAt: time.Now().UTC().Format(time.RFC3339), SaveData: saveData, Results: results}
-	b.saveLocked()
-	b.lastICCID = iccid
+	if iccid != "" {
+		b.profiles.Cards[iccid] = bandCardProfile{Band: chosen, Best: chosen, TestedAt: time.Now().UTC().Format(time.RFC3339), SaveData: saveData, Results: results}
+		b.saveLocked()
+		b.lastICCID = iccid
+	}
 	b.lostSince = time.Time{}
 	b.mu.Unlock()
 	note := "保持全部频段：锁定单个频段没有明显更好"
@@ -685,12 +687,38 @@ func (a *app) runBandGuard(ctx context.Context) {
 	}
 }
 
+func (b *bandOptimizer) hasActiveBandLockLocked() bool {
+	if b.state.LockedBand > 0 {
+		return true
+	}
+	for id, p := range b.profiles.Cards {
+		if id != "" && p.locks() {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) bandGuardOnce() {
+	b := &a.bands
+	// Fast path: once initial state and SIM home are known and no band lock is
+	// active (and the cached ICCID hasn't changed), skip the 5 AT queries per tick.
+	b.mu.Lock()
+	b.loadLocked()
+	initialized := b.state.MaskKnown && b.lastICCID != "" && cellularSIMHome.Load() != simHomeUnknown
+	hasLock := b.hasActiveBandLockLocked()
+	lastICCID := b.lastICCID
+	b.mu.Unlock()
+	if initialized && !hasLock {
+		if cached := a.cachedICCIDOnly(); cached == "" || cached == lastICCID {
+			return
+		}
+	}
+
 	if a.updatePending.Load() || !a.tryModuleOperation() {
 		return
 	}
 	defer a.moduleOperationMu.Unlock()
-	b := &a.bands
 	iccid := a.currentICCID()
 	radio := a.readBandRadio()
 	reg := a.registrationStatus()
@@ -819,18 +847,20 @@ func (a *app) bandActionAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 202, b.snapshot())
 	case "unlock", "reset":
 		defer a.moduleOperationMu.Unlock()
+		iccid := a.currentICCID()
 		b.mu.Lock()
 		b.loadLocked()
 		full := b.profiles.FullMask
 		if full == "" {
 			full = defaultFullBandMask
 		}
-		iccid := a.currentICCID()
-		if p, ok := b.profiles.Cards[iccid]; ok {
-			p.Disabled = true
-			p.Fallback = false
-			b.profiles.Cards[iccid] = p
-			b.saveLocked()
+		if iccid != "" {
+			if p, ok := b.profiles.Cards[iccid]; ok {
+				p.Disabled = true
+				p.Fallback = false
+				b.profiles.Cards[iccid] = p
+				b.saveLocked()
+			}
 		}
 		b.mu.Unlock()
 		if err := a.setLTEBands(full); err != nil {
@@ -842,6 +872,10 @@ func (a *app) bandActionAPI(w http.ResponseWriter, r *http.Request) {
 	case "lock":
 		defer a.moduleOperationMu.Unlock()
 		iccid := a.currentICCID()
+		if iccid == "" {
+			writeError(w, 409, "读不到 SIM 卡，无法锁定频段")
+			return
+		}
 		b.mu.Lock()
 		b.loadLocked()
 		p, ok := b.profiles.Cards[iccid]

@@ -95,9 +95,14 @@ func (c *usbATESIMChannel) csimFull(apdu []byte, channel byte) ([]byte, uint16, 
 	return sendFull(c.csim, apdu, channel)
 }
 
+var (
+	reUSBCSIM = regexp.MustCompile(`\+CSIM:\s*\d+\s*,\s*"?([0-9A-Fa-f]+)"?`)
+	reUSBCCHO = regexp.MustCompile(`\+CCHO:\s*(\d+)`)
+	reUSBCGLA = regexp.MustCompile(`\+CGLA:\s*\d+\s*,\s*"?([0-9A-Fa-f]+)"?`)
+)
+
 func parseUSBCSIM(resp string) (string, bool) {
-	re := regexp.MustCompile(`\+CSIM:\s*\d+\s*,\s*"?([0-9A-Fa-f]+)"?`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBCSIM.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return "", false
 	}
@@ -183,8 +188,7 @@ func apduHeader(apdu []byte) string {
 }
 
 func parseUSBCCHO(resp string) (int, bool) {
-	re := regexp.MustCompile(`\+CCHO:\s*(\d+)`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBCCHO.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return 0, false
 	}
@@ -196,8 +200,7 @@ func parseUSBCCHO(resp string) (int, bool) {
 }
 
 func parseUSBCGLA(resp string) (string, bool) {
-	re := regexp.MustCompile(`\+CGLA:\s*\d+\s*,\s*"?([0-9A-Fa-f]+)"?`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBCGLA.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return "", false
 	}

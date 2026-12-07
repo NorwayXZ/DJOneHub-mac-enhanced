@@ -3,7 +3,7 @@ package main
 import (
 	"log"
 	"runtime"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -18,22 +18,49 @@ func hostUSBNetMode() string {
 	return "1"
 }
 
-// usbnetChecked keeps the check to once per process: after the reboot the
-// module comes back in a new worker, which checks again and finds it set.
-var usbnetChecked atomic.Bool
+// Track usbnet verification per open USB AT handle so that skipping due to
+// "module busy" or swapping modules in single-module mode still retries.
+var (
+	usbnetCheckMu        sync.Mutex
+	usbnetCheckInFlight  bool
+	usbnetConfirmedUSBAT *usbAT
+	usbnetConfirmedModem bool
+)
 
 // ensureHostUSBNet sets usbnet to this computer's mode on a module that lacks it and
 // reboots the module so the adapter appears. Called after the AT bridge opens.
 func (a *app) ensureHostUSBNet() {
-	if (runtime.GOOS != "darwin" && runtime.GOOS != "windows") || a.demo || coordinatorOnly || !usbnetChecked.CompareAndSwap(false, true) {
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "windows") || a.demo || coordinatorOnly {
 		return
 	}
+	handle := a.currentUSBAT()
+	usbnetCheckMu.Lock()
+	if usbnetCheckInFlight {
+		usbnetCheckMu.Unlock()
+		return
+	}
+	if a.modem != nil && usbnetConfirmedModem {
+		usbnetCheckMu.Unlock()
+		return
+	}
+	if a.modem == nil && handle != nil && usbnetConfirmedUSBAT == handle {
+		usbnetCheckMu.Unlock()
+		return
+	}
+	usbnetCheckInFlight = true
+	usbnetCheckMu.Unlock()
+
 	go func() {
+		defer func() {
+			usbnetCheckMu.Lock()
+			usbnetCheckInFlight = false
+			usbnetCheckMu.Unlock()
+		}()
 		// Wait for any running module operation (switch, setup) to finish.
 		deadline := time.Now().Add(3 * time.Minute)
 		for !a.tryModuleOperation() {
 			if time.Now().After(deadline) {
-				log.Printf("usbnet check: module busy, skipped")
+				log.Printf("usbnet check: module busy, skipped (will retry on next reconnect)")
 				return
 			}
 			time.Sleep(10 * time.Second)
@@ -42,7 +69,17 @@ func (a *app) ensureHostUSBNet() {
 		want := hostUSBNetMode()
 		current, err := a.runATCommand(`AT+QCFG="usbnet"`, 5*time.Second)
 		mode := parseUSBNetMode(current)
-		if err != nil || mode == "" || mode == want {
+		if err != nil || mode == "" {
+			return
+		}
+		if mode == want {
+			usbnetCheckMu.Lock()
+			if a.modem != nil {
+				usbnetConfirmedModem = true
+			} else if handle != nil {
+				usbnetConfirmedUSBAT = handle
+			}
+			usbnetCheckMu.Unlock()
 			return
 		}
 		log.Printf("usbnet check: mode %s gives this computer no network adapter, setting %s", mode, want)
@@ -57,6 +94,9 @@ func (a *app) ensureHostUSBNet() {
 		if _, err := a.runATCommand("AT+CFUN=1,1", 4*time.Second); err != nil {
 			log.Printf("usbnet check: reboot failed: %v", err)
 			return
+		}
+		if a.modem == nil {
+			a.markUSBATDetached("usbnet mode updated")
 		}
 		log.Printf("usbnet check: module rebooting to bring up the network adapter")
 	}()

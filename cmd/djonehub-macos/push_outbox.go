@@ -17,6 +17,8 @@ type pushItem struct {
 	Channel string    `json:"channel"` // telegram | wechat
 	Title   string    `json:"title"`
 	Body    string    `json:"body"`
+	Module  string    `json:"module,omitempty"`
+	Sender  string    `json:"sender,omitempty"`
 	Created time.Time `json:"created"`
 	Tries   int       `json:"tries"`
 	Error   string    `json:"error,omitempty"`
@@ -42,22 +44,41 @@ func deliverPush(s forwardSettings, title, body string, attempts int, onTelegram
 	failed := sendForward(context.Background(), s, title, body, attempts, onTelegram...)
 	notePushResult(failed)
 	for channel, err := range failed {
-		log.Printf("push %q via %s failed, queued for retry: %v", title, channel, err)
-		queuePush(channel, title, body, err)
+		id := queuePushItem(channel, title, body, "", "", err)
+		// Never log title/body: SMS push titles contain OTP codes and phone numbers.
+		log.Printf("push %s (kind=note len=%d) via %s failed, queued for retry: %v", id, len(body), channel, err)
+	}
+}
+
+// deliverSMSPush delivers an incoming SMS push and preserves its module/sender
+// reply metadata in the outbox so late retries remain replyable in Telegram.
+func deliverSMSPush(s forwardSettings, title, body, module, sender string, attempts int) {
+	remember := func(id int64) { rememberSMSPush(id, module, sender) }
+	failed := sendForward(context.Background(), s, title, body, attempts, remember)
+	notePushResult(failed)
+	for channel, err := range failed {
+		id := queuePushItem(channel, title, body, module, sender, err)
+		log.Printf("push %s (kind=sms len=%d) via %s failed, queued for retry: %v", id, len(body), channel, err)
 	}
 }
 
 func queuePush(channel, title, body string, err error) {
+	_ = queuePushItem(channel, title, body, "", "", err)
+}
+
+func queuePushItem(channel, title, body, module, sender string, err error) string {
 	now := time.Now()
+	id := strconv.FormatInt(now.UnixNano(), 36) + channel
 	_ = pushOutbox.update(func(f *pushOutboxFile) {
 		f.Items = append(f.Items, pushItem{
-			ID:      strconv.FormatInt(now.UnixNano(), 36) + channel,
-			Channel: channel, Title: title, Body: body, Created: now, Tries: 1, Error: err.Error(),
+			ID:      id,
+			Channel: channel, Title: title, Body: body, Module: module, Sender: sender, Created: now, Tries: 1, Error: err.Error(),
 		})
 		if len(f.Items) > pushOutboxMax {
 			f.Items = f.Items[len(f.Items)-pushOutboxMax:]
 		}
 	})
+	return id
 }
 
 func notePushResult(failed map[string]error) {
@@ -119,7 +140,13 @@ func flushPushOutbox(ctx context.Context, now time.Time) {
 			continue
 		}
 		body := fmt.Sprintf("（补发：%s 时未能送达）\n%s", it.Created.Local().Format("01-02 15:04"), it.Body)
-		failed := sendForward(ctx, only, it.Title, body, 1)
+		var failed map[string]error
+		if it.Channel == "telegram" && it.Sender != "" {
+			mod, sender := it.Module, it.Sender
+			failed = sendForward(ctx, only, it.Title, body, 1, func(id int64) { rememberSMSPush(id, mod, sender) })
+		} else {
+			failed = sendForward(ctx, only, it.Title, body, 1)
+		}
 		if err := failed[it.Channel]; err != nil {
 			done[it.ID] = err.Error()
 			down[it.Channel] = true

@@ -77,6 +77,25 @@ func (a *app) forgetCardICCID() {
 	a.iccid.mu.Unlock()
 }
 
+// cachedICCIDOnly returns the most recently observed ICCID from in-memory
+// caches without issuing any USB AT command.
+func (a *app) cachedICCIDOnly() string {
+	a.iccid.mu.Lock()
+	if a.iccid.value != "" && time.Since(a.iccid.at) < time.Minute {
+		v := a.iccid.value
+		a.iccid.mu.Unlock()
+		return v
+	}
+	a.iccid.mu.Unlock()
+
+	a.statusCache.mu.Lock()
+	defer a.statusCache.mu.Unlock()
+	if !a.statusCache.at.IsZero() && time.Since(a.statusCache.at) < time.Minute {
+		return normICCID(a.statusCache.data.ICCID)
+	}
+	return ""
+}
+
 // cardName: the eSIM Profile name when known, else the ICCID's last digits.
 func cardName(iccid string) string {
 	iccid = normICCID(iccid)

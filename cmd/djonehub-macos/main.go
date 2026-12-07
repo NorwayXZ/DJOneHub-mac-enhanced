@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"log"
 	"net"
@@ -101,6 +102,7 @@ type app struct {
 	esimMu            sync.RWMutex
 	esim              *esim.Manager
 	esimSwitchAllowed bool
+	usbStateMu        sync.RWMutex
 	usbAT             *usbAT
 	port              string
 	demo              bool
@@ -110,11 +112,12 @@ type app struct {
 	usbATBackoffUntil time.Time
 	usbATBackoffErr   string
 
-	smsMu          sync.RWMutex
-	smsOperationMu sync.Mutex
-	sms            []receivedSMS
-	smsSendMu      sync.Mutex
-	smsReassembler *smscodec.Reassembler
+	smsMu                sync.RWMutex
+	smsOperationMu       sync.Mutex
+	sms                  []receivedSMS
+	smsSendMu            sync.Mutex
+	smsReassembler       *smscodec.Reassembler
+	smsReassembledLogged map[string]struct{}
 
 	smsPollInterval  time.Duration
 	smsAutoCleanupME bool
@@ -263,9 +266,27 @@ func (c usbConfig) withUAC(enabled bool) string {
 	return `AT+QCFG="usbcfg",` + strings.Join(fields, ",")
 }
 
+var (
+	reUSBCFG            = regexp.MustCompile(`(?im)^\s*\+QCFG:\s*"usbcfg"\s*,\s*([^\r\n]+)`)
+	reUSBATCSQ          = regexp.MustCompile(`\+CSQ:\s*(\d+),`)
+	reUSBATOperator     = regexp.MustCompile(`\+COPS:\s*\d+,\d+,"([^"]*)"`)
+	reUSBATReg          = regexp.MustCompile(`\+(?:CE)?REG:\s*\d+,(\d+)`)
+	reUSBATQNWInfo      = regexp.MustCompile(`\+QNWINFO:\s*"([^"]*)","[^"]*","([^"]*)",(\d+)`)
+	reUSBATCPMSUsed     = regexp.MustCompile(`\+CPMS:\s*(\d+),`)
+	reCNUMStrip         = regexp.MustCompile(`[^0-9+]`)
+	reMacNetSvcHeader   = regexp.MustCompile(`^\((\*|\d+)\)\s+(.+)$`)
+	reMacNetSvcDetail   = regexp.MustCompile(`^\(Hardware Port:\s*([^,]+),\s*Device:\s*([^)]+)\)$`)
+	reMacEnDevice       = regexp.MustCompile(`^en\d+$`)
+	reUSBNetMode        = regexp.MustCompile(`\+QCFG:\s*"usbnet",(\d+)`)
+	rePDPContexts       = regexp.MustCompile(`\+CGDCONT:\s*(\d+),"([^"]*)","([^"]*)"`)
+	reActivePDPContexts = regexp.MustCompile(`\+CGACT:\s*(\d+),1`)
+	rePDPAddresses      = regexp.MustCompile(`\+CGPADDR:\s*\d+,"([^"]*)"`)
+	reMEPhonebookStatus = regexp.MustCompile(`\+CPBS:\s*"ME",(\d+),(\d+)`)
+	reMEPhonebookEntry  = regexp.MustCompile(`(?m)\+CPBR:\s*(\d+),"([^"]*)",\d+,"([^"]*)"`)
+)
+
 func parseUSBConfig(resp string) (usbConfig, error) {
-	re := regexp.MustCompile(`(?im)^\s*\+QCFG:\s*"usbcfg"\s*,\s*([^\r\n]+)`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBCFG.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return usbConfig{}, errors.New("模块未返回可识别的 USBCFG 配置")
 	}
@@ -427,14 +448,16 @@ func main() {
 			} else {
 				instance.port = usbATDevice.Description()
 				instance.discoveryError = ""
-				defer usbATDevice.Close()
+				defer instance.closeCurrentUSBAT()
 				log.Printf("USB AT bridge opened on DJI %s", usbATDevice.Description())
 				if changed, profileErr := instance.autoEnableMacAudioProfile(); profileErr != nil {
 					log.Printf("Mac audio profile check: %v", profileErr)
 				} else if changed {
+					instance.usbStateMu.Lock()
 					instance.discoveryError = "正在恢复 Mac 完整模式，请等待模块重新连接"
+					instance.usbStateMu.Unlock()
 				}
-				if instance.usbAT != nil {
+				if instance.currentUSBAT() != nil {
 					instance.initUSBATESIMManager()
 					// Network repair can wait through two DHCP attempts. Do not
 					// hold the local API listener hostage during startup: the App
@@ -443,12 +466,6 @@ func main() {
 				}
 			}
 			log.Printf("modem discovery skipped: %v", err)
-			go instance.startSMSPoller(context.Background())
-			go instance.runSIMKeepAlive(context.Background())
-			go instance.startCallPoller(context.Background())
-			go instance.startGPSPoller(context.Background())
-			go instance.startSignalRecovery(context.Background())
-			go instance.syncGPSState()
 			serve(instance, listen)
 			return
 		}
@@ -504,9 +521,6 @@ func main() {
 	}
 
 	go manager.CheckAllSMS()
-	go instance.startCallPoller(context.Background())
-	go instance.startGPSPoller(context.Background())
-	go instance.syncGPSState()
 
 	serve(instance, listen)
 }
@@ -516,8 +530,9 @@ func (a *app) initUSBATESIMManager() {
 		return
 	}
 	esimManager, err := esim.NewManager(esim.ManagerOptions{
-		DeviceID:  "mac-usbat",
-		Transport: "custom",
+		DeviceID:      "mac-usbat",
+		Transport:     "custom",
+		ICCIDProvider: a.cachedICCIDOnly,
 		SmartCardChannelFactory: func() (driver.SmartCardChannel, error) {
 			return newUSBATESIMChannel(a.runATCommand), nil
 		},
@@ -563,6 +578,17 @@ func serve(instance *app, listen string) {
 	ctx, stop := shutdownContext()
 	defer stop()
 	if !instance.demo {
+		instance.proxy.lifecycle = ctx
+		if instance.modem == nil {
+			go instance.startSMSPoller(ctx)
+			go instance.runSIMKeepAlive(ctx)
+			go instance.startSignalRecovery(ctx)
+			go instance.resumePendingESIMSwitchRecovery(ctx)
+			go instance.resumePendingModuleSetup(ctx)
+		}
+		go instance.startCallPoller(ctx)
+		go instance.startGPSPoller(ctx)
+		go instance.syncGPSState()
 		go instance.startCellularPolicyGuard(ctx)
 		go instance.runProxyAutoStart(ctx)
 		go instance.runBandGuard(ctx)
@@ -576,7 +602,8 @@ func serve(instance *app, listen string) {
 	}
 
 	if !instance.demo {
-		log.Printf("DJOneHub is using %s", instance.port)
+		port, _, _ := instance.usbStateSnapshot()
+		log.Printf("DJOneHub is using %s", port)
 	}
 	log.Printf("Open http://%s", listen)
 	listener, err := net.Listen("tcp", listen)
@@ -777,23 +804,59 @@ func intPropertyOrZero(block, name string) int {
 	return value
 }
 
-func intProperty(block, name string) (int, bool) {
-	pattern := regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `"\s*=\s*(\d+)`)
-	match := pattern.FindStringSubmatch(block)
-	if len(match) != 2 {
-		return 0, false
+func skipASCIIWhitespace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		i++
 	}
-	value, err := strconv.Atoi(match[1])
-	return value, err == nil
+	return i
+}
+
+func intProperty(block, name string) (int, bool) {
+	needle := `"` + name + `"`
+	for offset := 0; offset < len(block); {
+		idx := strings.Index(block[offset:], needle)
+		if idx < 0 {
+			return 0, false
+		}
+		pos := skipASCIIWhitespace(block, offset+idx+len(needle))
+		if pos < len(block) && block[pos] == '=' {
+			pos = skipASCIIWhitespace(block, pos+1)
+			start := pos
+			for pos < len(block) && block[pos] >= '0' && block[pos] <= '9' {
+				pos++
+			}
+			if pos > start {
+				value, err := strconv.Atoi(block[start:pos])
+				return value, err == nil
+			}
+		}
+		offset += idx + len(needle)
+	}
+	return 0, false
 }
 
 func stringProperty(block, name string) string {
-	pattern := regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `"\s*=\s*"([^"]*)"`)
-	match := pattern.FindStringSubmatch(block)
-	if len(match) != 2 {
-		return ""
+	needle := `"` + name + `"`
+	for offset := 0; offset < len(block); {
+		idx := strings.Index(block[offset:], needle)
+		if idx < 0 {
+			return ""
+		}
+		pos := skipASCIIWhitespace(block, offset+idx+len(needle))
+		if pos < len(block) && block[pos] == '=' {
+			pos = skipASCIIWhitespace(block, pos+1)
+			if pos < len(block) && block[pos] == '"' {
+				pos++
+				end := strings.IndexByte(block[pos:], '"')
+				if end >= 0 {
+					return block[pos : pos+end]
+				}
+				return ""
+			}
+		}
+		offset += idx + len(needle)
 	}
-	return match[1]
+	return ""
 }
 
 func formatHexProperty(block, name string) string {
@@ -902,15 +965,21 @@ func (a *app) pollSMSOnce() error {
 		a.setSMSPollStatus(err)
 		return err
 	}
-	messages, err := a.readUSBATSMS()
+	u := a.currentUSBAT()
+	if u == nil {
+		err := errors.New("USB AT device is not open")
+		a.setSMSPollStatus(err)
+		return err
+	}
+	messages, meHasMessages, err := a.readUSBATSMS(u)
 	if err != nil {
-		a.resetUSBATIfGone(err)
+		a.resetUSBATHandleIfGone(u, err)
 		a.setSMSPollStatus(err)
 		return err
 	}
 	added, total := a.mergeSMS(messages)
 	a.forwardNewSMS(added)
-	if a.smsAutoCleanupME && len(messages) > 0 {
+	if a.smsAutoCleanupME && meHasMessages {
 		before, after, cleanupErr := a.clearUSBATSMSMemory("ME")
 		if cleanupErr != nil {
 			log.Printf("auto cleanup ME SMS failed: %v", cleanupErr)
@@ -925,21 +994,50 @@ func (a *app) pollSMSOnce() error {
 	return nil
 }
 
+func (a *app) currentUSBAT() *usbAT {
+	a.usbStateMu.RLock()
+	u := a.usbAT
+	a.usbStateMu.RUnlock()
+	return u
+}
+
+func (a *app) usbStateSnapshot() (port, discoveryErr string, usbDev *usbDeviceStatus) {
+	a.usbStateMu.RLock()
+	port, discoveryErr, usbDev = a.port, a.discoveryError, a.usbDevice
+	a.usbStateMu.RUnlock()
+	return port, discoveryErr, usbDev
+}
+
+func (a *app) closeCurrentUSBAT() {
+	a.usbStateMu.Lock()
+	old := a.usbAT
+	a.usbAT = nil
+	a.usbStateMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+}
+
 func (a *app) ensureUSBAT() error {
 	if coordinatorOnly {
 		return errors.New("module control belongs to isolated workers")
 	}
-	if a.demo || a.modem != nil || a.usbAT != nil {
+	if a.demo || a.modem != nil || a.currentUSBAT() != nil {
 		return nil
 	}
 	if a.currentUSBDevice() == nil {
+		a.usbStateMu.Lock()
 		a.port = "未检测到 DJI USB 设备"
 		a.discoveryError = "DJI USB device is not connected"
+		a.usbStateMu.Unlock()
 		return errors.New("DJI USB device is not connected")
 	}
-	if !a.usbATBackoffUntil.IsZero() && time.Now().Before(a.usbATBackoffUntil) {
-		if a.usbATBackoffErr != "" {
-			return fmt.Errorf("USB AT is cooling down after disconnect: %s", a.usbATBackoffErr)
+	a.usbStateMu.RLock()
+	backoffUntil, backoffErr := a.usbATBackoffUntil, a.usbATBackoffErr
+	a.usbStateMu.RUnlock()
+	if !backoffUntil.IsZero() && time.Now().Before(backoffUntil) {
+		if backoffErr != "" {
+			return fmt.Errorf("USB AT is cooling down after disconnect: %s", backoffErr)
 		}
 		return errors.New("USB AT is cooling down after disconnect")
 	}
@@ -947,8 +1045,17 @@ func (a *app) ensureUSBAT() error {
 	// Serialize opens: a stuck libusb open must not freeze every caller.
 	a.usbATOpenMu.Lock()
 	defer a.usbATOpenMu.Unlock()
-	if a.usbAT != nil {
+	if a.currentUSBAT() != nil {
 		return nil
+	}
+	a.usbStateMu.RLock()
+	backoffUntil, backoffErr = a.usbATBackoffUntil, a.usbATBackoffErr
+	a.usbStateMu.RUnlock()
+	if !backoffUntil.IsZero() && time.Now().Before(backoffUntil) {
+		if backoffErr != "" {
+			return fmt.Errorf("USB AT is cooling down after disconnect: %s", backoffErr)
+		}
+		return errors.New("USB AT is cooling down after disconnect")
 	}
 
 	dev, err := a.openUSBATWithTimeout()
@@ -956,16 +1063,20 @@ func (a *app) ensureUSBAT() error {
 		if strings.Contains(err.Error(), "open timed out") {
 			// The stuck libusb call keeps running in the background; back off
 			// so retries do not pile up while the module USB is unstable.
+			a.usbStateMu.Lock()
 			a.usbATBackoffUntil = time.Now().Add(30 * time.Second)
 			a.usbATBackoffErr = err.Error()
+			a.usbStateMu.Unlock()
 		}
 		return err
 	}
+	a.usbStateMu.Lock()
 	a.usbAT = dev
 	a.usbATBackoffUntil = time.Time{}
 	a.usbATBackoffErr = ""
 	a.port = dev.Description()
 	a.discoveryError = ""
+	a.usbStateMu.Unlock()
 	log.Printf("USB AT bridge opened on DJI %s", dev.Description())
 	a.ensureHostUSBNet()
 	if scopedUSBSession != 0 {
@@ -990,7 +1101,8 @@ func (a *app) ensureUSBAT() error {
 // non-UAC USB tuple: that tuple may be an untouched factory module or a module
 // configured by another tool.
 func (a *app) autoEnableMacAudioProfile() (bool, error) {
-	if a.demo || a.usbAT == nil {
+	u := a.currentUSBAT()
+	if a.demo || u == nil {
 		return false, nil
 	}
 	a.usbProfileMu.Lock()
@@ -1003,7 +1115,7 @@ func (a *app) autoEnableMacAudioProfile() (bool, error) {
 	if !armed {
 		return false, nil
 	}
-	response, err := a.usbAT.Command(`AT+QCFG="usbcfg"`, 8*time.Second)
+	response, err := u.Command(`AT+QCFG="usbcfg"`, 8*time.Second)
 	if err != nil {
 		return false, err
 	}
@@ -1014,7 +1126,7 @@ func (a *app) autoEnableMacAudioProfile() (bool, error) {
 	if config.uacEnabled() {
 		return false, nil
 	}
-	if _, err := a.usbAT.Command(config.withUAC(true), 8*time.Second); err != nil {
+	if _, err := u.Command(config.withUAC(true), 8*time.Second); err != nil {
 		return false, err
 	}
 	a.usbProfileMu.Lock()
@@ -1024,11 +1136,11 @@ func (a *app) autoEnableMacAudioProfile() (bool, error) {
 		return false, err
 	}
 	a.usbProfileMu.Unlock()
-	if _, err := a.usbAT.Command("AT+CFUN=1,1", 3*time.Second); err != nil {
+	if _, err := u.Command("AT+CFUN=1,1", 3*time.Second); err != nil {
 		return false, err
 	}
 	log.Printf("module arrived in iPhone/iPad mode; restoring Mac USB Audio and re-enumerating")
-	a.markUSBATDetached("switching to Mac complete USB profile")
+	a.markUSBATHandleDetached(u, "switching to Mac complete USB profile")
 	return true, nil
 }
 
@@ -1063,7 +1175,11 @@ func (a *app) openUSBATWithTimeout() (*usbAT, error) {
 }
 
 func (a *app) resetUSBATIfGone(err error) {
-	if err == nil || a.usbAT == nil {
+	a.resetUSBATHandleIfGone(nil, err)
+}
+
+func (a *app) resetUSBATHandleIfGone(stale *usbAT, err error) {
+	if err == nil || a.currentUSBAT() == nil {
 		return
 	}
 	text := strings.ToUpper(err.Error())
@@ -1072,22 +1188,36 @@ func (a *app) resetUSBATIfGone(err error) {
 		!strings.Contains(text, "USB AT COMMAND TIMED OUT") {
 		return
 	}
-	a.markUSBATDetached(err.Error())
+	a.markUSBATHandleDetached(stale, err.Error())
 }
 
 // markUSBATDetached clears state belonging to a physically removed module.
 // A later status/SMS poll will discover and open a newly connected module.
 func (a *app) markUSBATDetached(reason string) {
-	if a.usbAT != nil {
-		log.Printf("USB AT bridge detached; waiting for a new enumeration: %s", reason)
-		a.usbAT.Close()
-		a.usbAT = nil
+	a.markUSBATHandleDetached(nil, reason)
+}
+
+// markUSBATHandleDetached detaches the current USB AT handle unless stale is
+// non-nil and a newer handle has already been opened in its place.
+func (a *app) markUSBATHandleDetached(stale *usbAT, reason string) {
+	a.usbStateMu.Lock()
+	if stale != nil && a.usbAT != stale {
+		a.usbStateMu.Unlock()
+		return
 	}
+	old := a.usbAT
+	a.usbAT = nil
 	a.usbDevice = nil
 	a.port = "未检测到 DJI USB 设备"
 	a.discoveryError = "DJI USB device is not connected"
 	a.usbATBackoffUntil = time.Now().Add(2 * time.Second)
 	a.usbATBackoffErr = reason
+	a.usbStateMu.Unlock()
+
+	if old != nil {
+		log.Printf("USB AT bridge detached; waiting for a new enumeration: %s", reason)
+		old.Close()
+	}
 	// A module reboot or re-enumeration can change USBCFG outside this process.
 	// Do not keep reporting a previously cached "ready" state in that case.
 	a.invalidateReadyModuleSetup()
@@ -1095,7 +1225,9 @@ func (a *app) markUSBATDetached(reason string) {
 	a.callConfigured = false
 	a.callMu.Unlock()
 	if manager, _ := a.currentESIMManager(); manager != nil {
-		manager.NotifyModemReset()
+		// Delay reload past the detach cooldown + USB re-enumeration window so
+		// we do not probe all 10 AIDs while the module is still detached.
+		manager.NotifyModemResetDelayed(4 * time.Second)
 	}
 }
 
@@ -1117,24 +1249,27 @@ func (a *app) startSignalRecovery(ctx context.Context) {
 }
 
 func (a *app) signalRecoveryOnce() {
-	if !a.tryModuleOperation() {
-		return
-	}
-	defer a.moduleOperationMu.Unlock()
 	if a.demo || a.modem != nil {
 		return
 	}
+	// Open USB AT outside moduleOperationMu so a 12s libusb open does not
+	// cause spurious 409 "module busy" errors on user actions.
 	if err := a.ensureUSBAT(); err != nil {
 		return
 	}
-	if a.usbAT == nil {
+	u := a.currentUSBAT()
+	if u == nil {
 		return
 	}
 
-	reg, signal, err := a.probeCellularHealth()
+	if !a.tryModuleOperation() {
+		return
+	}
+	reg, signal, err := a.probeCellularHealth(u)
 	if err != nil {
+		a.moduleOperationMu.Unlock()
 		// The USB AT channel itself broke; let the next cycle re-open it.
-		a.resetUSBATIfGone(err)
+		a.resetUSBATHandleIfGone(u, err)
 		return
 	}
 	if reg == 1 || reg == 5 {
@@ -1143,7 +1278,7 @@ func (a *app) signalRecoveryOnce() {
 		}
 		a.lostSignalCount = 0
 		a.noteRegistered()
-		a.checkModuleLink()
+		a.checkModuleLink(u)
 		a.refreshCarrierDNS()
 	} else {
 		a.lostSignalCount++
@@ -1154,32 +1289,36 @@ func (a *app) signalRecoveryOnce() {
 		}
 		// Without a usable SIM (empty slot, or an eSIM with no enabled
 		// Profile) there is nothing to register, so do not keep rebooting.
-		ready := a.simReady()
+		ready := a.simReady(u)
 		a.noteLost(reg, signal, ready)
 		if a.lostSignalCount >= 3 && ready {
-			cimi, _ := a.usbAT.Command("AT+CIMI", 3*time.Second)
+			cimi, _ := u.Command("AT+CIMI", 3*time.Second)
 			if simSettling(parseUSBATIMSI(cimi), time.Now()) {
 				// Hold at the first step so escalation starts over once
 				// the SIM settles on one identity.
 				a.lostSignalCount = 3
 				logQuietly("sim-settling", "cellular signal recovery paused: SIM changed identity recently, letting it search")
 			} else {
-				a.recoverSignal()
+				a.recoverSignal(u)
 			}
 		}
 	}
-
-	// The USB network interface rarely drops by itself, so only re-check
-	// DHCP every minute to avoid hammering networksetup.
-	if time.Since(a.lastNetworkCheck) >= 60*time.Second {
+	needDHCPCheck := time.Since(a.lastNetworkCheck) >= 60*time.Second
+	if needDHCPCheck {
 		a.lastNetworkCheck = time.Now()
+	}
+	a.moduleOperationMu.Unlock()
+
+	// Run DHCP check outside moduleOperationMu: ensureCellularDHCP has its own
+	// networkRepairMu and can wait up to 2x15s for macOS networksetup.
+	if needDHCPCheck {
 		a.ensureCellularDHCP()
 	}
 }
 
 // checkModuleLink restarts a registered module whose USB network has stopped
 // handing the Mac an address (see linkDownReboot).
-func (a *app) checkModuleLink() {
+func (a *app) checkModuleLink(u *usbAT) {
 	if time.Since(a.lastLinkCheck) < 15*time.Second {
 		return
 	}
@@ -1207,43 +1346,43 @@ func (a *app) checkModuleLink() {
 		return
 	}
 	// An IPv6-only bearer legitimately gives the Mac no IPv4 address.
-	if resp, err := a.usbAT.Command("AT+CGPADDR=1", 3*time.Second); err != nil || !pdpHasIPv4(resp) {
+	if resp, err := u.Command("AT+CGPADDR=1", 3*time.Second); err != nil || !pdpHasIPv4(resp) {
 		return
 	}
 	if step == linkCycleRadio {
 		a.linkRadioCycled = true
 		log.Printf("cellular link: no DHCP answer from the module, cycling radio to restart its network")
-		_, _ = a.usbAT.Command("AT+CFUN=0", 8*time.Second)
+		_, _ = u.Command("AT+CFUN=0", 8*time.Second)
 		time.Sleep(3 * time.Second)
-		_, _ = a.usbAT.Command("AT+CFUN=1", 8*time.Second)
+		_, _ = u.Command("AT+CFUN=1", 8*time.Second)
 		return
 	}
 	a.linkDownSince = time.Time{}
 	markSignalReboot()
 	log.Printf("cellular link: still no address after %s, rebooting module (AT+CFUN=1,1)", linkDownReboot)
-	_, _ = a.usbAT.Command("AT+CFUN=1,1", 3*time.Second)
-	a.markUSBATDetached("cellular link recovery reboot")
+	_, _ = u.Command("AT+CFUN=1,1", 3*time.Second)
+	a.markUSBATHandleDetached(u, "cellular link recovery reboot")
 }
 
 // probeCellularHealth cheaply reads registration and signal without running
 // the full status command set.
-func (a *app) probeCellularHealth() (reg int, signalDBM int, err error) {
-	cregResp, err := a.usbAT.Command("AT+CREG?", 3*time.Second)
+func (a *app) probeCellularHealth(u *usbAT) (reg int, signalDBM int, err error) {
+	cregResp, err := u.Command("AT+CREG?", 3*time.Second)
 	if err != nil {
 		return 0, 0, err
 	}
-	ceregResp, _ := a.usbAT.Command("AT+CEREG?", 3*time.Second)
-	csqResp, _ := a.usbAT.Command("AT+CSQ", 3*time.Second)
+	ceregResp, _ := u.Command("AT+CEREG?", 3*time.Second)
+	csqResp, _ := u.Command("AT+CSQ", 3*time.Second)
 	return firstNonZeroRegistration(cregResp, ceregResp), parseUSBATCSQDBM(csqResp), nil
 }
 
 // recoverSignal escalates step by step after the module has been without a
 // network for several consecutive checks: re-attach, radio cycle, and finally
 // a throttled full module reboot.
-func (a *app) recoverSignal() {
+func (a *app) recoverSignal(u *usbAT) {
 	a.recoveryMu.Lock()
 	defer a.recoveryMu.Unlock()
-	if a.usbAT == nil {
+	if u == nil {
 		return
 	}
 	switch {
@@ -1253,28 +1392,28 @@ func (a *app) recoverSignal() {
 		// taken for lost and every button fails with "module busy" for a
 		// minute. So only wake a radio that stopped searching, and never
 		// undo a manual carrier (some roaming SIMs register only that way).
-		if cops, _ := a.usbAT.Command("AT+COPS?", 3*time.Second); operatorDeregistered(cops) {
+		if cops, _ := u.Command("AT+COPS?", 3*time.Second); operatorDeregistered(cops) {
 			log.Printf("cellular signal recovery: restarting automatic network selection")
-			_, _ = a.usbAT.Command("AT+COPS=0", 5*time.Second)
+			_, _ = u.Command("AT+COPS=0", 5*time.Second)
 		}
 	case a.lostSignalCount == 24:
 		log.Printf("cellular signal recovery: cycling radio (AT+CFUN=0 then 1)")
 		// A carrier that rejected the SIM once is written into the SIM's
 		// forbidden list and never tried again, even after the plan is
 		// activated or the outage ends; forget it so the search retries.
-		if resp, err := a.usbAT.Command(clearForbiddenNetworks, 5*time.Second); err == nil && strings.Contains(resp, "+CRSM: 144") {
+		if resp, err := u.Command(clearForbiddenNetworks, 5*time.Second); err == nil && strings.Contains(resp, "+CRSM: 144") {
 			log.Printf("cellular signal recovery: cleared the SIM's forbidden network list")
 		}
-		_, _ = a.usbAT.Command("AT+CFUN=0", 5*time.Second)
+		_, _ = u.Command("AT+CFUN=0", 5*time.Second)
 		time.Sleep(3 * time.Second)
-		if a.usbAT != nil {
-			_, _ = a.usbAT.Command("AT+CFUN=1", 10*time.Second)
+		if cur := a.currentUSBAT(); cur != nil {
+			_, _ = cur.Command("AT+CFUN=1", 10*time.Second)
 		}
 	case a.lostSignalCount >= 60 && time.Since(lastSignalReboot()) >= 15*time.Minute:
 		markSignalReboot()
 		log.Printf("cellular signal recovery: rebooting module (AT+CFUN=1,1)")
-		_, _ = a.usbAT.Command("AT+CFUN=1,1", 3*time.Second)
-		a.markUSBATDetached("cellular signal recovery reboot")
+		_, _ = u.Command("AT+CFUN=1,1", 3*time.Second)
+		a.markUSBATHandleDetached(u, "cellular signal recovery reboot")
 	}
 }
 
@@ -1284,6 +1423,10 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/module-mode", a.moduleModeChange)
 	mux.HandleFunc("GET /api/modules", func(w http.ResponseWriter, r *http.Request) { writeError(w, 404, "multi-module mode is disabled") })
 	mux.HandleFunc("POST /api/update/prepare", a.prepareUpdateAPI)
+	mux.HandleFunc("POST /api/update/cancel", func(w http.ResponseWriter, _ *http.Request) {
+		a.endUpdateLease()
+		writeJSON(w, http.StatusOK, map[string]bool{"cancelled": true})
+	})
 	mux.HandleFunc("GET /api/proxy", a.proxyStatusAPI)
 	mux.HandleFunc("POST /api/proxy", a.proxyActionAPI)
 	mux.HandleFunc("GET /api/proxy/links", a.proxyLinksAPI)
@@ -1435,6 +1578,7 @@ func securityHeaders(next http.Handler) http.Handler {
 				http.Error(w, "cross-site request rejected", 403)
 				return
 			}
+			w.Header().Set("Cache-Control", "no-store")
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
@@ -1446,9 +1590,10 @@ func securityHeaders(next http.Handler) http.Handler {
 func (a *app) health(w http.ResponseWriter, _ *http.Request) {
 	usbDevice := a.currentUSBDevice()
 	esimManager, _ := a.currentESIMManager()
+	port, discoveryErr, _ := a.usbStateSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "port": a.port, "esim_available": a.demo || esimManager != nil, "demo": a.demo,
-		"usb_device": usbDevice, "discovery_error": a.discoveryError,
+		"ok": true, "port": port, "esim_available": a.demo || esimManager != nil, "demo": a.demo,
+		"usb_device": usbDevice, "discovery_error": discoveryErr,
 	})
 }
 
@@ -1476,13 +1621,13 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 	if a.modem == nil {
 		// A libusb handle may survive a physical unplug. Refresh the macOS USB
 		// inventory before using it so the UI never reports a stale connection.
-		if a.usbAT != nil && a.currentUSBDevice() == nil {
-			a.markUSBATDetached("DJI USB device disconnected")
+		if u := a.currentUSBAT(); u != nil && a.currentUSBDevice() == nil {
+			a.markUSBATHandleDetached(u, "DJI USB device disconnected")
 		}
 		if err := a.ensureUSBAT(); err != nil {
 			logQuietly("usb-at-retry", "USB AT retry failed: %v", err)
 		}
-		if a.usbAT != nil {
+		if u := a.currentUSBAT(); u != nil {
 			status, err := a.usbATStatus()
 			if err == nil {
 				writeJSON(w, http.StatusOK, struct {
@@ -1491,10 +1636,11 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 				}{status, cardCapabilityFor(status.ICCID)})
 				return
 			}
-			a.resetUSBATIfGone(err)
+			a.resetUSBATHandleIfGone(u, err)
 			log.Printf("USB AT status failed: %v", err)
 		}
 		usbDevice := a.currentUSBDevice()
+		_, discoveryErr, _ := a.usbStateSnapshot()
 		summary := "未发现 AT 串口"
 		operator := "未连接"
 		network := "不可用"
@@ -1509,7 +1655,7 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 			"network_mode":    network,
 			"sim_inserted":    false,
 			"hardware_status": summary,
-			"discovery_error": a.discoveryError,
+			"discovery_error": discoveryErr,
 			"usb_device":      usbDevice,
 		})
 		return
@@ -1519,25 +1665,34 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 
 func (a *app) currentUSBDevice() *usbDeviceStatus {
 	if a.modem != nil || a.demo {
-		return a.usbDevice
+		a.usbStateMu.RLock()
+		d := a.usbDevice
+		a.usbStateMu.RUnlock()
+		return d
 	}
 	usbDevice := discoverDJIUSBDevice()
 	// Never retain the last successful scan: that is stale after an unplug.
+	a.usbStateMu.Lock()
 	a.usbDevice = usbDevice
+	a.usbStateMu.Unlock()
 	return usbDevice
 }
 
 func (a *app) readUSBATStatus() (modem.DeviceStatus, error) {
-	firmwareResp, _ := a.usbAT.Command("ATI", 3*time.Second)
-	cpinResp, cpinErr := a.usbAT.Command("AT+CPIN?", 3*time.Second)
-	csqResp, _ := a.usbAT.Command("AT+CSQ", 3*time.Second)
-	ceregResp, _ := a.usbAT.Command("AT+CEREG?", 3*time.Second)
-	cregResp, _ := a.usbAT.Command("AT+CREG?", 3*time.Second)
-	copsResp, _ := a.usbAT.Command("AT+COPS?", 3*time.Second)
-	qccidResp, _ := a.usbAT.Command("AT+QCCID", 3*time.Second)
-	cimiResp, _ := a.usbAT.Command("AT+CIMI", 3*time.Second)
-	qnwinfoResp, _ := a.usbAT.Command("AT+QNWINFO", 3*time.Second)
-	usbnetResp, _ := a.usbAT.Command(`AT+QCFG="usbnet"`, 3*time.Second)
+	u := a.currentUSBAT()
+	if u == nil {
+		return modem.DeviceStatus{}, errors.New("USB AT device is not open")
+	}
+	firmwareResp, _ := u.Command("ATI", 3*time.Second)
+	cpinResp, cpinErr := u.Command("AT+CPIN?", 3*time.Second)
+	csqResp, _ := u.Command("AT+CSQ", 3*time.Second)
+	ceregResp, _ := u.Command("AT+CEREG?", 3*time.Second)
+	cregResp, _ := u.Command("AT+CREG?", 3*time.Second)
+	copsResp, _ := u.Command("AT+COPS?", 3*time.Second)
+	qccidResp, _ := u.Command("AT+QCCID", 3*time.Second)
+	cimiResp, _ := u.Command("AT+CIMI", 3*time.Second)
+	qnwinfoResp, _ := u.Command("AT+QNWINFO", 3*time.Second)
+	usbnetResp, _ := u.Command(`AT+QCFG="usbnet"`, 3*time.Second)
 
 	if cpinErr != nil {
 		return modem.DeviceStatus{}, cpinErr
@@ -1621,8 +1776,7 @@ func parseUSBATIMSI(resp string) string {
 }
 
 func parseUSBATCSQDBM(resp string) int {
-	re := regexp.MustCompile(`\+CSQ:\s*(\d+),`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBATCSQ.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return 0
 	}
@@ -1634,8 +1788,7 @@ func parseUSBATCSQDBM(resp string) int {
 }
 
 func parseUSBATOperator(resp string) string {
-	re := regexp.MustCompile(`\+COPS:\s*\d+,\d+,"([^"]*)"`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBATOperator.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return ""
 	}
@@ -1644,8 +1797,7 @@ func parseUSBATOperator(resp string) string {
 
 func firstNonZeroRegistration(responses ...string) int {
 	for _, resp := range responses {
-		re := regexp.MustCompile(`\+(?:CE)?REG:\s*\d+,(\d+)`)
-		match := re.FindStringSubmatch(resp)
+		match := reUSBATReg.FindStringSubmatch(resp)
 		if len(match) != 2 {
 			continue
 		}
@@ -1673,8 +1825,7 @@ func registrationText(status int) string {
 }
 
 func parseUSBATQNWInfo(resp string) (mode, duplex, band string, channel uint32) {
-	re := regexp.MustCompile(`\+QNWINFO:\s*"([^"]*)","[^"]*","([^"]*)",(\d+)`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBATQNWInfo.FindStringSubmatch(resp)
 	if len(match) != 4 {
 		return "", "", "", 0
 	}
@@ -1695,22 +1846,29 @@ func parseUSBATQNWInfo(resp string) (mode, duplex, band string, channel uint32) 
 	return mode, duplex, band, channel
 }
 
-func (a *app) readUSBATSMS() ([]receivedSMS, error) {
-	if _, err := a.usbAT.Command("AT+CMGF=0", 3*time.Second); err != nil {
-		return nil, fmt.Errorf("set SMS PDU mode: %w", err)
+func (a *app) readUSBATSMS(u *usbAT) ([]receivedSMS, bool, error) {
+	if u == nil {
+		return nil, false, errors.New("USB AT device is not open")
+	}
+	if _, err := u.Command("AT+CMGF=0", 3*time.Second); err != nil {
+		return nil, false, fmt.Errorf("set SMS PDU mode: %w", err)
 	}
 	memories := []string{"SM", "ME"}
 	seen := make(map[string]bool)
 	messages := make([]receivedSMS, 0)
+	meHasMessages := false
 	var errs []string
 	for _, memory := range memories {
-		items, err := a.readUSBATSMSFromMemory(memory)
+		items, used, err := a.readUSBATSMSFromMemory(u, memory)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", memory, err))
 			continue
 		}
+		if memory == "ME" && (used > 0 || len(items) > 0) {
+			meHasMessages = true
+		}
 		for _, item := range items {
-			key := item.Sender + "\x00" + item.Content + "\x00" + item.Timestamp.Format(time.RFC3339Nano)
+			key := smsCacheKey(item)
 			if seen[key] {
 				continue
 			}
@@ -1719,12 +1877,12 @@ func (a *app) readUSBATSMS() ([]receivedSMS, error) {
 		}
 	}
 	if len(messages) == 0 && len(errs) == len(memories) {
-		return nil, fmt.Errorf("list SMS failed: %s", strings.Join(errs, "; "))
+		return nil, false, fmt.Errorf("list SMS failed: %s", strings.Join(errs, "; "))
 	}
 	sort.SliceStable(messages, func(i, j int) bool {
 		return messages[i].Timestamp.After(messages[j].Timestamp)
 	})
-	return messages, nil
+	return messages, meHasMessages, nil
 }
 
 type smsStoreListing struct {
@@ -1737,29 +1895,41 @@ type smsStoreListing struct {
 // this often, in case a message was deleted and another arrived in between.
 const smsStoreRelist = 10 * time.Minute
 
-func (a *app) readUSBATSMSFromMemory(memory string) ([]receivedSMS, error) {
-	cpms, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
+func (a *app) readUSBATSMSFromMemory(u *usbAT, memory string) ([]receivedSMS, int, error) {
+	cpms, err := u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("select storage: %w", err)
+		return nil, 0, fmt.Errorf("select storage: %w", err)
 	}
 	used := parseUSBATCPMSUsed(cpms)
 	if last, ok := a.smsStore[memory]; ok && strings.Contains(cpms, "+CPMS:") && last.used == used && time.Since(last.listedAt) < smsStoreRelist {
-		return last.messages, nil
+		return last.messages, used, nil
 	}
-	messages, err := a.listUSBATSMS()
+	messages, err := a.listUSBATSMS(u)
 	if err != nil {
-		return nil, err
+		return nil, used, err
 	}
 	if a.smsStore == nil {
 		a.smsStore = map[string]smsStoreListing{}
 	}
 	a.smsStore[memory] = smsStoreListing{used: used, listedAt: time.Now(), messages: messages}
-	return messages, nil
+	return messages, used, nil
+}
+
+// deterministicPDUTimestamp produces a stable non-zero epoch timestamp from a
+// PDU's header/payload hash so undecodable or zero-timestamp PDUs keep a
+// consistent smsCacheKey across 10-minute store relists instead of re-pushing.
+func deterministicPDUTimestamp(header, pduHex string) time.Time {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.TrimSpace(header)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.ToUpper(strings.TrimSpace(pduHex))))
+	sum := h.Sum64()
+	return time.Unix(1, int64(sum%1_000_000_000)).UTC()
 }
 
 // listUSBATSMS lists and decodes every message in the selected store.
-func (a *app) listUSBATSMS() ([]receivedSMS, error) {
-	resp, err := a.usbAT.Command("AT+CMGL=4", 15*time.Second)
+func (a *app) listUSBATSMS(u *usbAT) ([]receivedSMS, error) {
+	resp, err := u.Command("AT+CMGL=4", 15*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("list SMS: %w", err)
 	}
@@ -1771,7 +1941,7 @@ func (a *app) listUSBATSMS() ([]receivedSMS, error) {
 			messages = append(messages, receivedSMS{
 				Sender:    "PDU",
 				Content:   fmt.Sprintf("[短信解析失败] %v\n%s", err, item.pdu),
-				Timestamp: time.Now(),
+				Timestamp: deterministicPDUTimestamp(item.header, item.pdu),
 			})
 			continue
 		}
@@ -1784,7 +1954,18 @@ func (a *app) listUSBATSMS() ([]receivedSMS, error) {
 				continue
 			}
 			msg.Content = content
-			log.Printf("USB AT long SMS reassembled: sender=%s segments=%d", msg.Sender, concat.Total)
+			// Log at most once per newly reassembled SMS ID without leaking the
+			// sender phone number into launchd.log on every 10-min store relist.
+			logKey := smsCacheKey(msg)
+			if a.smsReassembledLogged == nil {
+				a.smsReassembledLogged = make(map[string]struct{})
+			} else if len(a.smsReassembledLogged) >= 500 {
+				a.smsReassembledLogged = make(map[string]struct{})
+			}
+			if _, seen := a.smsReassembledLogged[logKey]; !seen {
+				a.smsReassembledLogged[logKey] = struct{}{}
+				log.Printf("USB AT long SMS reassembled: segments=%d", concat.Total)
+			}
 		}
 		messages = append(messages, msg)
 	}
@@ -1798,16 +1979,20 @@ func (a *app) listUSBATSMS() ([]receivedSMS, error) {
 }
 
 func (a *app) clearUSBATSMSMemory(memory string) (before, after int, err error) {
-	resp, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
+	u := a.currentUSBAT()
+	if u == nil {
+		return 0, 0, errors.New("USB AT device is not open")
+	}
+	resp, err := u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
 	if err != nil {
 		return 0, 0, fmt.Errorf("select storage: %w", err)
 	}
 	before = parseUSBATCPMSUsed(resp)
 	delete(a.smsStore, memory)
-	if _, err := a.usbAT.Command("AT+CMGD=1,4", 20*time.Second); err != nil {
+	if _, err := u.Command("AT+CMGD=1,4", 20*time.Second); err != nil {
 		return before, 0, fmt.Errorf("delete messages: %w", err)
 	}
-	resp, err = a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
+	resp, err = u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
 	if err != nil {
 		return before, 0, fmt.Errorf("recheck storage: %w", err)
 	}
@@ -1847,8 +2032,7 @@ func (a *app) clearSMSCache() {
 }
 
 func parseUSBATCPMSUsed(resp string) int {
-	re := regexp.MustCompile(`\+CPMS:\s*(\d+),`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBATCPMSUsed.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return 0
 	}
@@ -1904,7 +2088,7 @@ func decodeUSBATPDU(header, pduHex string) (receivedSMS, smscodec.ConcatInfo, er
 		return receivedSMS{}, smscodec.ConcatInfo{}, err
 	}
 	if timestamp.IsZero() {
-		timestamp = time.Now()
+		timestamp = deterministicPDUTimestamp(header, raw)
 	}
 	return receivedSMS{Sender: sender, Content: content, Timestamp: timestamp}, concat, nil
 }
@@ -1996,7 +2180,7 @@ func parseCNUM(response string) string {
 			continue
 		}
 		raw := strings.Trim(strings.TrimSpace(fields[1]), `"`)
-		digits := regexp.MustCompile(`[^0-9+]`).ReplaceAllString(raw, "")
+		digits := reCNUMStrip.ReplaceAllString(raw, "")
 		if len(strings.TrimPrefix(digits, "+")) >= 5 {
 			return digits
 		}
@@ -2084,12 +2268,13 @@ func (a *app) runATCommand(command string, timeout time.Duration) (string, error
 		if err := a.ensureUSBAT(); err != nil {
 			return "", err
 		}
-		if a.usbAT == nil {
+		u := a.currentUSBAT()
+		if u == nil {
 			return "", errors.New("AT serial port is unavailable")
 		}
-		response, err := a.usbAT.Command(command, timeout)
+		response, err := u.Command(command, timeout)
 		if err != nil {
-			a.resetUSBATIfGone(err)
+			a.resetUSBATHandleIfGone(u, err)
 		}
 		return response, err
 	}
@@ -2154,13 +2339,14 @@ func (a *app) sendUSBATSMS(phone, message string) (int, error) {
 	if err := a.ensureUSBAT(); err != nil {
 		return 0, err
 	}
-	if a.usbAT == nil {
+	u := a.currentUSBAT()
+	if u == nil {
 		return 0, errors.New("AT serial port is unavailable")
 	}
 
-	modeResponse, err := a.usbAT.Command("AT+CMGF=0", 5*time.Second)
+	modeResponse, err := u.Command("AT+CMGF=0", 5*time.Second)
 	if err != nil {
-		a.resetUSBATIfGone(err)
+		a.resetUSBATHandleIfGone(u, err)
 		return 0, fmt.Errorf("set SMS PDU mode: %w", err)
 	}
 	if !atProbeSucceeded(modeResponse) {
@@ -2174,13 +2360,13 @@ func (a *app) sendUSBATSMS(phone, message string) (int, error) {
 	for i, tpdu := range tpdus {
 		pdu := append([]byte{0x00}, tpdu...)
 		payload := []byte(strings.ToUpper(hex.EncodeToString(pdu)) + "\x1a")
-		response, sendErr := a.usbAT.CommandWithPrompt(
+		response, sendErr := u.CommandWithPrompt(
 			fmt.Sprintf("AT+CMGS=%d", tpduLengths[i]),
 			payload,
 			45*time.Second,
 		)
 		if sendErr != nil {
-			a.resetUSBATIfGone(sendErr)
+			a.resetUSBATHandleIfGone(u, sendErr)
 			return i, fmt.Errorf("send SMS segment %d/%d: %w", i+1, len(tpdus), sendErr)
 		}
 		if atResponseIsError(response) || !strings.Contains(response, "+CMGS:") || !atProbeSucceeded(response) {
@@ -2434,16 +2620,14 @@ func discoverMacNetworkServices() ([]macNetworkService, error) {
 }
 
 func parseMacNetworkServices(output string) []macNetworkService {
-	header := regexp.MustCompile(`^\((\*|\d+)\)\s+(.+)$`)
-	detail := regexp.MustCompile(`^\(Hardware Port:\s*([^,]+),\s*Device:\s*([^)]+)\)$`)
 	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
 	var services []macNetworkService
 	for index := 0; index+1 < len(lines); index++ {
-		match := header.FindStringSubmatch(strings.TrimSpace(lines[index]))
+		match := reMacNetSvcHeader.FindStringSubmatch(strings.TrimSpace(lines[index]))
 		if len(match) != 3 {
 			continue
 		}
-		info := detail.FindStringSubmatch(strings.TrimSpace(lines[index+1]))
+		info := reMacNetSvcDetail.FindStringSubmatch(strings.TrimSpace(lines[index+1]))
 		if len(info) != 3 {
 			continue
 		}
@@ -2461,7 +2645,7 @@ func isDJICellularService(service macNetworkService) bool {
 	port := strings.ToLower(strings.TrimSpace(service.HardwarePort))
 	name := strings.ToLower(strings.TrimSpace(service.Name))
 	matchesBaiwang := strings.Contains(port, "baiwang") || strings.Contains(name, "baiwang")
-	return matchesBaiwang && regexp.MustCompile(`^en\d+$`).MatchString(service.Device)
+	return matchesBaiwang && reMacEnDevice.MatchString(service.Device)
 }
 
 func setMacNetworkServiceEnabled(name string, enabled bool) error {
@@ -2556,8 +2740,8 @@ func (a *app) ensureCellularDHCP() {
 	}
 	// DHCP keeps failing: report the modem USB networking mode so a fresh
 	// machine can be diagnosed (usbnet=0 means the adapter never comes up).
-	if a.usbAT != nil {
-		if resp, err := a.usbAT.Command(`AT+QCFG="usbnet"`, 3*time.Second); err == nil {
+	if u := a.currentUSBAT(); u != nil {
+		if resp, err := u.Command(`AT+QCFG="usbnet"`, 3*time.Second); err == nil {
 			log.Printf("cellular DHCP repair: AT+QCFG usbnet => %s", strings.TrimSpace(resp))
 		}
 	}
@@ -2626,6 +2810,7 @@ func createMacNetworkService(name, device string) error {
 type macIPv4ServiceInfo struct {
 	Address string
 	Subnet  string
+	Router  string
 }
 
 func parseMacIPv4ServiceInfo(output string) macIPv4ServiceInfo {
@@ -2640,6 +2825,8 @@ func parseMacIPv4ServiceInfo(output string) macIPv4ServiceInfo {
 			info.Address = strings.TrimSpace(value)
 		case "Subnet mask":
 			info.Subnet = strings.TrimSpace(value)
+		case "Router":
+			info.Router = strings.TrimSpace(value)
 		}
 	}
 	return info
@@ -2748,7 +2935,16 @@ func appendUnique(items []string, value string) []string {
 	return append(items, value)
 }
 
-func (a *app) applyCellularPolicyLocked() error {
+func containsString(items []string, value string) bool {
+	for _, item := range items {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) applyCellularPolicyLocked(forcePersist bool) error {
 	services, err := discoverMacNetworkServices()
 	if err != nil {
 		return err
@@ -2759,7 +2955,8 @@ func (a *app) applyCellularPolicyLocked() error {
 		// an automatic fallback may still select 4G, but it cannot send traffic
 		// through a route whose gateway is the interface itself.
 		var skipped []string
-		applied := 0
+		enforced := 0
+		changed := false
 		for _, service := range services {
 			if !isHardwareCellularService(service) || service.Disabled {
 				continue
@@ -2769,20 +2966,36 @@ func (a *app) applyCellularPolicyLocked() error {
 				skipped = append(skipped, err.Error())
 				continue
 			}
+			// Skip redundant networksetup -setmanual and file writes when the
+			// route is already self-pointed (Router == Address).
+			if info.Router != "" && info.Router == info.Address {
+				if !containsString(a.disabled4GServices, service.Name) {
+					a.disabled4GServices = append(a.disabled4GServices, service.Name)
+					changed = true
+				}
+				enforced++
+				continue
+			}
 			if err := blockMacNetworkServiceRoute(service.Name, info); err != nil {
 				skipped = append(skipped, err.Error())
 				continue
 			}
-			a.disabled4GServices = appendUnique(a.disabled4GServices, service.Name)
-			applied++
+			if !containsString(a.disabled4GServices, service.Name) {
+				a.disabled4GServices = append(a.disabled4GServices, service.Name)
+			}
+			changed = true
+			enforced++
 		}
-		if applied == 0 {
+		if enforced == 0 {
 			if len(skipped) == 0 {
 				return errors.New("未找到可用的 4G 网络服务")
 			}
 			return errors.New(strings.Join(skipped, "; "))
 		}
-		return a.persistNetworkPolicyLocked()
+		if changed || forcePersist {
+			return a.persistNetworkPolicyLocked()
+		}
+		return nil
 	}
 	var restoreErrors []string
 	for _, name := range a.disabled4GServices {
@@ -2847,7 +3060,7 @@ func (a *app) setCellularPolicy(w http.ResponseWriter, r *http.Request) {
 	previousForceOff := a.force4GOff
 	previousServices := append([]string(nil), a.disabled4GServices...)
 	a.force4GOff = body.ForceOff
-	if err := a.applyCellularPolicyLocked(); err != nil {
+	if err := a.applyCellularPolicyLocked(true); err != nil {
 		a.force4GOff = previousForceOff
 		a.disabled4GServices = previousServices
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -2867,7 +3080,7 @@ func (a *app) startCellularPolicyGuard(ctx context.Context) {
 		if err := a.loadNetworkPolicyLocked(); err != nil {
 			log.Printf("load cellular policy: %v", err)
 		} else if a.force4GOff {
-			if err := a.applyCellularPolicyLocked(); err != nil {
+			if err := a.applyCellularPolicyLocked(false); err != nil {
 				log.Printf("enforce cellular force-off policy: %v", err)
 			}
 		}
@@ -2928,6 +3141,9 @@ func (a *app) rebootModule(w http.ResponseWriter, _ *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if !a.demo && a.modem == nil {
+		a.markUSBATDetached("manual module reboot")
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": true,
@@ -3094,12 +3310,14 @@ func (a *app) setUSBProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("已写入 Mac 模式，但模块重启失败: %v", err))
 		return
 	}
+	if !a.demo && a.modem == nil {
+		a.markUSBATDetached("switched to Mac complete USB profile")
+	}
 	writeJSON(w, http.StatusAccepted, profileStatus(updated, raw, true, "已恢复 Mac 完整模式，模块正在重新连接"))
 }
 
 func parseUSBNetMode(resp string) string {
-	re := regexp.MustCompile(`\+QCFG:\s*"usbnet",(\d+)`)
-	match := re.FindStringSubmatch(resp)
+	match := reUSBNetMode.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return ""
 	}
@@ -3107,9 +3325,8 @@ func parseUSBNetMode(resp string) string {
 }
 
 func parsePDPContexts(resp string) []pdpContext {
-	re := regexp.MustCompile(`\+CGDCONT:\s*(\d+),"([^"]*)","([^"]*)"`)
 	var contexts []pdpContext
-	for _, match := range re.FindAllStringSubmatch(resp, -1) {
+	for _, match := range rePDPContexts.FindAllStringSubmatch(resp, -1) {
 		id, _ := strconv.Atoi(match[1])
 		contexts = append(contexts, pdpContext{ID: id, PDN: match[2], APN: match[3]})
 	}
@@ -3117,9 +3334,8 @@ func parsePDPContexts(resp string) []pdpContext {
 }
 
 func parseActivePDPContexts(resp string) []int {
-	re := regexp.MustCompile(`\+CGACT:\s*(\d+),1`)
 	var contexts []int
-	for _, match := range re.FindAllStringSubmatch(resp, -1) {
+	for _, match := range reActivePDPContexts.FindAllStringSubmatch(resp, -1) {
 		id, _ := strconv.Atoi(match[1])
 		contexts = append(contexts, id)
 	}
@@ -3127,8 +3343,7 @@ func parseActivePDPContexts(resp string) []int {
 }
 
 func parsePDPAddresses(resp string) []string {
-	re := regexp.MustCompile(`\+CGPADDR:\s*\d+,"([^"]*)"`)
-	match := re.FindStringSubmatch(resp)
+	match := rePDPAddresses.FindStringSubmatch(resp)
 	if len(match) != 2 {
 		return nil
 	}
@@ -3451,8 +3666,7 @@ func (a *app) runATOK(command string, timeout time.Duration) (string, error) {
 }
 
 func parseMEPhonebookStatus(response string) (used, total int, err error) {
-	re := regexp.MustCompile(`\+CPBS:\s*"ME",(\d+),(\d+)`)
-	match := re.FindStringSubmatch(response)
+	match := reMEPhonebookStatus.FindStringSubmatch(response)
 	if len(match) != 3 {
 		return 0, 0, errors.New("ME 通讯录容量未返回")
 	}
@@ -3465,9 +3679,8 @@ func parseMEPhonebookStatus(response string) (used, total int, err error) {
 }
 
 func parseMEPhonebookEntries(response string) []modulePhonebookEntry {
-	re := regexp.MustCompile(`(?m)\+CPBR:\s*(\d+),"([^"]*)",\d+,"([^"]*)"`)
 	entries := make([]modulePhonebookEntry, 0)
-	for _, match := range re.FindAllStringSubmatch(response, -1) {
+	for _, match := range reMEPhonebookEntry.FindAllStringSubmatch(response, -1) {
 		index, err := strconv.Atoi(match[1])
 		if err == nil {
 			entries = append(entries, modulePhonebookEntry{Index: index, Number: match[2], Text: match[3]})
@@ -3813,7 +4026,15 @@ func (a *app) enableProfile(ctx context.Context, esimManager *esim.Manager, icci
 		}
 	}
 	if rebootRequested && !a.demo {
-		go a.recoverLinkAfterSwitch()
+		if a.modem == nil {
+			a.markUSBATDetached("eSIM profile switch reboot")
+		}
+		switchedAt := markPendingESIMSwitchRecovery()
+		recoveryCtx := a.proxy.lifecycle
+		if recoveryCtx == nil {
+			recoveryCtx = context.Background()
+		}
+		go a.recoverLinkAfterSwitch(recoveryCtx, switchedAt)
 	}
 	return result, rebootRequested, rebootResponse, rebootWarning, nil
 }
@@ -3909,11 +4130,13 @@ func (a *app) downloadESIMProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "eSIM manager is unavailable")
 		return
 	}
-	a.esimWriting.Store(true)
-	defer a.esimWriting.Store(false)
-	// Let a poll already on the AT channel finish before the download starts.
-	a.smsOperationMu.Lock()
-	a.smsOperationMu.Unlock()
+	if !isReaderRequest(r) {
+		a.esimWriting.Store(true)
+		defer a.esimWriting.Store(false)
+		// Let a poll already on the AT channel finish before the download starts.
+		a.smsOperationMu.Lock()
+		a.smsOperationMu.Unlock()
+	}
 	var body struct {
 		SMDP             string `json:"smdp"`
 		MatchingID       string `json:"matching_id"`
@@ -3950,7 +4173,9 @@ func (a *app) downloadESIMProfile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"message": "演示：Profile 下载完成"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	// Decouple from r.Context(): a client closing its HTTP connection mid-install
+	// must not cancel SM-DP+ profile installation or install notification delivery.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	result, err := esimManager.DownloadProfile(ctx, body.AID, body.SMDP, body.MatchingID, body.ConfirmationCode, body.IMEI, func(event esim.DownloadProgressEvent) {
 		log.Printf("eSIM download %d%% %s", event.Pct, event.Msg)
@@ -3982,7 +4207,10 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func (a *app) simReady() bool {
-	resp, err := a.usbAT.Command("AT+CPIN?", 3*time.Second)
+func (a *app) simReady(u *usbAT) bool {
+	if u == nil {
+		return false
+	}
+	resp, err := u.Command("AT+CPIN?", 3*time.Second)
 	return err == nil && strings.Contains(resp, "READY")
 }

@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -172,6 +174,71 @@ func smsForwardText(item receivedSMS, module string) (title, body string) {
 	return title, body
 }
 
+const (
+	smsPushedMaxEntries = 200
+	smsPushedTTL        = 2 * forwardMaxAge
+)
+
+var (
+	smsPushedMu     sync.Mutex
+	smsPushedLoaded bool
+	smsPushedPath   string
+	smsPushedKeys   map[string]int64
+)
+
+func smsPushedKeyHash(item receivedSMS) string {
+	sum := sha256.Sum256([]byte(smsCacheKey(item)))
+	return hex.EncodeToString(sum[:16])
+}
+
+func claimSMSPushKey(item receivedSMS, now time.Time) bool {
+	key := smsPushedKeyHash(item)
+	path := moduleStatePath("sms-pushed.json")
+
+	smsPushedMu.Lock()
+	defer smsPushedMu.Unlock()
+	if !smsPushedLoaded || smsPushedPath != path {
+		smsPushedKeys = map[string]int64{}
+		smsPushedPath = path
+		smsPushedLoaded = true
+		if path != "" {
+			if data, err := os.ReadFile(path); err == nil {
+				_ = json.Unmarshal(data, &smsPushedKeys)
+			}
+		}
+	}
+	cutoff := now.Add(-smsPushedTTL).Unix()
+	for k, ts := range smsPushedKeys {
+		if ts < cutoff {
+			delete(smsPushedKeys, k)
+		}
+	}
+	if _, seen := smsPushedKeys[key]; seen {
+		return false
+	}
+	if len(smsPushedKeys) >= smsPushedMaxEntries {
+		// Evict oldest entry to stay bounded.
+		var oldestKey string
+		var oldestTS int64
+		for k, ts := range smsPushedKeys {
+			if oldestKey == "" || ts < oldestTS {
+				oldestKey, oldestTS = k, ts
+			}
+		}
+		if oldestKey != "" {
+			delete(smsPushedKeys, oldestKey)
+		}
+	}
+	smsPushedKeys[key] = now.Unix()
+	if path != "" {
+		if data, err := json.Marshal(smsPushedKeys); err == nil {
+			_ = os.MkdirAll(filepath.Dir(path), 0o700)
+			_ = writeFileAtomicPrivate(path, data)
+		}
+	}
+	return true
+}
+
 // forwardNewSMS pushes messages that just arrived; it never blocks the poller.
 func (a *app) forwardNewSMS(items []receivedSMS) {
 	settings := forwarding.get()
@@ -184,9 +251,11 @@ func (a *app) forwardNewSMS(items []receivedSMS) {
 		if !item.Timestamp.IsZero() && now.Sub(item.Timestamp) > forwardMaxAge {
 			continue
 		}
+		if !claimSMSPushKey(item, now) {
+			continue
+		}
 		title, body := smsForwardText(item, module)
-		remember := func(id int64) { rememberSMSPush(id, scopedModuleID, item.Sender) }
-		go deliverPush(settings, title, body, 3, remember)
+		go deliverSMSPush(settings, title, body, scopedModuleID, item.Sender, 3)
 	}
 }
 
@@ -336,12 +405,20 @@ func postTelegram(ctx context.Context, client *http.Client, target string, paylo
 		Description string          `json:"description"`
 		Result      json.RawMessage `json:"result"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&reply)
+	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&reply)
 	if !reply.OK {
-		if reply.Description == "" {
-			reply.Description = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		desc := reply.Description
+		if desc == "" {
+			desc = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return telegramRejected{"Telegram 拒绝：" + reply.Description}
+		// Only genuine Telegram Bot API 4xx JSON rejections (bad token, chat
+		// not found, etc.) are non-retryable. HTTP 5xx (502/503/504) and
+		// non-JSON ISP/proxy block pages must remain transport errors so 4G
+		// cellular and SOCKS5 fallback routes are tried.
+		if decodeErr == nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && reply.Description != "" {
+			return telegramRejected{"Telegram 拒绝：" + desc}
+		}
+		return fmt.Errorf("Telegram 暂时不可用：%s", desc)
 	}
 	if into != nil && len(reply.Result) > 0 {
 		return json.Unmarshal(reply.Result, into)
@@ -433,12 +510,20 @@ func (a *app) smsForwardAPI(w http.ResponseWriter, r *http.Request) {
 	switch body.Channel {
 	case "telegram":
 		if !body.Test {
-			next.TelegramToken = strings.TrimSpace(body.TelegramToken)
-			next.TelegramChatID = strings.TrimSpace(body.TelegramChatID)
-			next.TelegramAPI = strings.TrimSpace(body.TelegramAPI)
+			token := strings.TrimSpace(body.TelegramToken)
+			chatID := strings.TrimSpace(body.TelegramChatID)
+			api := strings.TrimSpace(body.TelegramAPI)
+			if token == "" && chatID != "" && next.TelegramToken != "" {
+				token = next.TelegramToken
+			}
+			if token == "" && chatID == "" {
+				next.TelegramToken, next.TelegramChatID, next.TelegramAPI = "", "", ""
+			} else {
+				next.TelegramToken, next.TelegramChatID, next.TelegramAPI = token, chatID, api
+			}
 		}
-		if next.TelegramAPI != "" && !strings.HasPrefix(next.TelegramAPI, "https://") && !strings.HasPrefix(next.TelegramAPI, "http://") {
-			writeError(w, 400, "Telegram 接口地址要以 http:// 或 https:// 开头")
+		if next.TelegramAPI != "" && !strings.HasPrefix(next.TelegramAPI, "https://") {
+			writeError(w, 400, "Telegram 接口地址要以 https:// 开头")
 			return
 		}
 		if next.TelegramToken != "" && next.TelegramChatID != "" {
@@ -453,8 +538,16 @@ func (a *app) smsForwardAPI(w http.ResponseWriter, r *http.Request) {
 		}
 	case "wechat":
 		if !body.Test {
-			next.WeChatService = strings.TrimSpace(body.WeChatService)
-			next.WeChatKey = strings.TrimSpace(body.WeChatKey)
+			service := strings.TrimSpace(body.WeChatService)
+			key := strings.TrimSpace(body.WeChatKey)
+			if key == "" && service != "" && next.WeChatKey != "" {
+				key = next.WeChatKey
+			}
+			if key == "" && service == "" {
+				next.WeChatService, next.WeChatKey = "", ""
+			} else {
+				next.WeChatService, next.WeChatKey = service, key
+			}
 		}
 		if next.WeChatKey != "" {
 			if next.WeChatService != "pushplus" && next.WeChatService != "serverchan" {

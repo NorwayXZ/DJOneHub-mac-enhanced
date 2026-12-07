@@ -264,8 +264,11 @@ func (u *usbAT) Command(cmd string, timeout time.Duration) (string, error) {
 
 	deadline := time.Now().Add(timeout)
 	var chunks []string
-	for time.Now().Before(deadline) {
+	for {
 		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
 		if remaining > 900*time.Millisecond {
 			remaining = 900 * time.Millisecond
 		}
@@ -288,7 +291,7 @@ func (u *usbAT) Command(cmd string, timeout time.Duration) (string, error) {
 	if len(chunks) == 0 {
 		return "", errors.New("USB AT command timed out without response")
 	}
-	return normalizeATResponse(strings.Join(chunks, "")), nil
+	return normalizeATResponse(strings.Join(chunks, "")), errors.New("USB AT command timed out before completion")
 }
 
 // CommandWithPrompt executes an AT command that enters an interactive input
@@ -325,8 +328,11 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 	deadline := time.Now().Add(timeout)
 	var response strings.Builder
 	promptReceived := false
-	for time.Now().Before(deadline) {
+	for {
 		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
 		if remaining > 900*time.Millisecond {
 			remaining = 900 * time.Millisecond
 		}
@@ -350,7 +356,11 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 			if !atResponseHasPrompt(joined) {
 				continue
 			}
-			if err := u.bulkWriteLocked(u.endpointOut, followUp, time.Until(deadline)); err != nil {
+			writeRemaining := time.Until(deadline)
+			if writeRemaining <= 0 {
+				break
+			}
+			if err := u.bulkWriteLocked(u.endpointOut, followUp, writeRemaining); err != nil {
 				return normalizeATResponse(joined), err
 			}
 			promptReceived = true
@@ -374,9 +384,14 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 
 var errUSBTimeout = errors.New("usb timeout")
 
+const (
+	usbATMaxDrainReads   = 12
+	usbATDrainReadWindow = 12 * time.Millisecond
+)
+
 func (u *usbAT) drainLocked() {
-	for {
-		if _, err := u.bulkReadLocked(u.endpointIn, 80*time.Millisecond); err != nil {
+	for i := 0; i < usbATMaxDrainReads; i++ {
+		if _, err := u.bulkReadLocked(u.endpointIn, usbATDrainReadWindow); err != nil {
 			return
 		}
 	}
@@ -390,7 +405,25 @@ func (u *usbAT) Description() string {
 		u.identity.String(), u.iface, u.endpointOut, u.endpointIn)
 }
 
+// libusbTimeoutMS converts a positive Go duration into a libusb timeout in
+// milliseconds (>= 1). Passing 0 to libusb_bulk_transfer means infinite wait
+// and negative values wrap uint32 to ~49.7 days, so expired durations return ok=false.
+func libusbTimeoutMS(timeout time.Duration) (C.uint, bool) {
+	if timeout <= 0 {
+		return 0, false
+	}
+	ms := timeout.Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return C.uint(ms), true
+}
+
 func (u *usbAT) bulkWriteLocked(endpoint byte, payload []byte, timeout time.Duration) error {
+	timeoutMS, ok := libusbTimeoutMS(timeout)
+	if !ok {
+		return fmt.Errorf("USB bulk write: %w", errUSBTimeout)
+	}
 	var transferred C.int
 	ptr := unsafe.Pointer(&payload[0])
 	rc := C.libusb_bulk_transfer(
@@ -399,7 +432,7 @@ func (u *usbAT) bulkWriteLocked(endpoint byte, payload []byte, timeout time.Dura
 		(*C.uchar)(ptr),
 		C.int(len(payload)),
 		&transferred,
-		C.uint(timeout.Milliseconds()),
+		timeoutMS,
 	)
 	if rc != 0 {
 		return fmt.Errorf("USB bulk write: %s", usbErrorName(rc))
@@ -411,6 +444,10 @@ func (u *usbAT) bulkWriteLocked(endpoint byte, payload []byte, timeout time.Dura
 }
 
 func (u *usbAT) bulkReadLocked(endpoint byte, timeout time.Duration) ([]byte, error) {
+	timeoutMS, ok := libusbTimeoutMS(timeout)
+	if !ok {
+		return nil, errUSBTimeout
+	}
 	buf := make([]byte, 512)
 	var transferred C.int
 	rc := C.libusb_bulk_transfer(
@@ -419,7 +456,7 @@ func (u *usbAT) bulkReadLocked(endpoint byte, timeout time.Duration) ([]byte, er
 		(*C.uchar)(unsafe.Pointer(&buf[0])),
 		C.int(len(buf)),
 		&transferred,
-		C.uint(timeout.Milliseconds()),
+		timeoutMS,
 	)
 	if rc == C.LIBUSB_ERROR_TIMEOUT {
 		return nil, errUSBTimeout

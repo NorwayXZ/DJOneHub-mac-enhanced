@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -121,6 +122,24 @@ type tgUpdate struct {
 	} `json:"message"`
 }
 
+func isHeavyBotCommand(u tgUpdate) bool {
+	if u.Message == nil {
+		return false
+	}
+	fields := strings.Fields(strings.TrimSpace(u.Message.Text))
+	if len(fields) == 0 {
+		return false
+	}
+	command := strings.ToLower(strings.SplitN(fields[0], "@", 2)[0])
+	switch command {
+	case "/rotate", "/clean":
+		return true
+	case "/esim":
+		return len(fields) > 1
+	}
+	return false
+}
+
 func runTelegramBot(ctx context.Context, backend botBackend) {
 	telegramSOCKS = func() []string {
 		out := []string{}
@@ -132,6 +151,11 @@ func runTelegramBot(ctx context.Context, backend botBackend) {
 		return out
 	}
 	go runPushOutbox(ctx)
+	// Bound concurrent command goroutines so heavy /clean or /esim switches
+	// never freeze the getUpdates loop for minutes, while serializing heavy
+	// radio/eSIM operations so duplicate requests don't stampede.
+	botWorkers := make(chan struct{}, 8)
+	var heavyMu sync.Mutex
 	failures := 0
 	for ctx.Err() == nil {
 		settings := forwarding.get()
@@ -156,11 +180,34 @@ func runTelegramBot(ctx context.Context, backend botBackend) {
 			if u.Message == nil || strconv.FormatInt(u.Message.Chat.ID, 10) != settings.TelegramChatID {
 				continue // only the owner's chat gives orders
 			}
-			reply := handleBotMessage(ctx, backend, u)
-			if reply != "" {
-				if _, err := sendTelegram(ctx, settings, reply, u.Message.MessageID); err != nil {
-					log.Printf("telegram bot reply failed: %v", err)
-				}
+			updateCopy := u
+			settingsCopy := settings
+			heavy := isHeavyBotCommand(updateCopy)
+			select {
+			case botWorkers <- struct{}{}:
+				go func() {
+					defer func() { <-botWorkers }()
+					var reply string
+					if heavy {
+						if !heavyMu.TryLock() {
+							reply = "⏳ 上一个切换或换 IP 指令还在执行中，请稍候完成后再试。"
+						} else {
+							defer heavyMu.Unlock()
+							reply = handleBotMessage(ctx, backend, updateCopy)
+						}
+					} else {
+						reply = handleBotMessage(ctx, backend, updateCopy)
+					}
+					if reply != "" {
+						if _, err := sendTelegram(ctx, settingsCopy, reply, updateCopy.Message.MessageID); err != nil {
+							log.Printf("telegram bot reply failed: %v", err)
+						}
+					}
+				}()
+			default:
+				go func() {
+					_, _ = sendTelegram(ctx, settingsCopy, "⏳ 当前指令队列已满，请稍后再试。", updateCopy.Message.MessageID)
+				}()
 			}
 		}
 	}

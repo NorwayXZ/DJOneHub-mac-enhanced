@@ -183,9 +183,10 @@ const (
 // SGP.32 and SGP.02 labels are reserved for future read-only probes. Current consumer LPA-compatible ISD-R sessions are marked SGP.22 unless a later probe proves otherwise.
 
 const (
-	euiccSpecGuessSGP22Compat   = "sgp22_compatible"
-	euiccSpecConfidenceInferred = "inferred"
-	aidScanPolicyFullStatic     = aidScanPolicy("full_static")
+	euiccSpecGuessSGP22Compat    = "sgp22_compatible"
+	euiccSpecConfidenceInferred  = "inferred"
+	aidScanPolicyFullStatic      = aidScanPolicy("full_static")
+	aidScanPolicyDiscoveredFirst = aidScanPolicy("discovered_first")
 )
 
 type aidScanPolicy string
@@ -279,11 +280,14 @@ type Manager struct {
 	// clearChannels 是在首轮 AID 扫描前清理逐辑通道的回调（可选）
 	clearChannels func()
 
-	cacheMu                     sync.RWMutex   // 保护 chipInfoCache、overviewCache 与 discoveredEUICCs 等快照状态
-	opMu                        sync.Mutex     // eSIM 硬件操作互斥（同时只允许一个写操作）
-	opDone                      chan struct{}  // 写操作完成通知（替代 TryLock+Sleep 轮询）
-	chipInfoCache               *EUICCChipInfo // 芯片信息缓存（硬件信息基本不变）
-	overviewCache               *EsimOverview  // eSIM 总览缓存（跟随 Manager / Worker 实例）
+	cacheMu                     sync.RWMutex     // 保护 chipInfoCache、overviewCache、discoveredEUICCs 与 nonEUICCByICCID 等快照状态
+	opMu                        sync.Mutex       // 保护 writeActive、activeReads、waitingWriters 与 opDone 状态转换
+	writeActive                 bool             // 当前是否有独占写操作进行中
+	activeReads                 int              // 当前正在进行的并发读操作计数
+	waitingWriters              int              // 当前等待获取写锁的写操作计数（防写饥饿）
+	opDone                      chan struct{}    // 操作锁释放时的广播通知（仅在持有 opMu 时读写/关闭）
+	chipInfoCache               *EUICCChipInfo   // 芯片信息缓存（硬件信息基本不变）
+	overviewCache               *EsimOverview    // eSIM 总览缓存（跟随 Manager / Worker 实例）
 	overviewLastErr             error
 	overviewReloading           bool
 	overviewGeneration          uint64
@@ -291,6 +295,8 @@ type Manager struct {
 	profilesLoader              func() ([]EUICCProfiles, error)
 	suppressOverviewReloadUntil time.Time
 	discoveredEUICCs            []EUICCInfo
+	iccidProvider               func() string
+	nonEUICCByICCID             map[string]error
 	sf                          *singleflight.Group
 
 	onBeforeSwitch       func(SwitchOperation, string) uint64              // 切卡前执行的回调，返回本次 switch token
@@ -323,6 +329,7 @@ type ManagerOptions struct {
 	QMITransport            QMIAPDUTransport
 	SmartCardChannelFactory func() (driver.SmartCardChannel, error)
 	IMEIProvider            func(ctx context.Context) (string, error)
+	ICCIDProvider           func() string
 	OnBeforeSwitch          func(SwitchOperation, string) uint64
 	OnAfterSwitch           func(SwitchOperation, uint64)
 	OnSwitchFailed          func(SwitchOperation, uint64, error)
@@ -462,6 +469,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		transport:            transport,
 		sf:                   &singleflight.Group{},
 		imeiProvider:         opts.IMEIProvider,
+		iccidProvider:        opts.ICCIDProvider,
 		onBeforeSwitch:       opts.OnBeforeSwitch,
 		onAfterSwitch:        opts.OnAfterSwitch,
 		onSwitchFailed:       opts.OnSwitchFailed,
@@ -560,7 +568,45 @@ func (m *Manager) SeedDiscoveredEUICCs(infos []EUICCInfo) {
 }
 
 func (m *Manager) getEffectiveAIDPlan() aidScanPlan {
-	return aidScanPlan{Policy: aidScanPolicyFullStatic, AIDs: cloneAIDList(AIDs)}
+	m.cacheMu.RLock()
+	discovered := cloneEUICCInfoList(m.discoveredEUICCs)
+	m.cacheMu.RUnlock()
+
+	if len(discovered) == 0 {
+		return aidScanPlan{Policy: aidScanPolicyFullStatic, AIDs: cloneAIDList(AIDs)}
+	}
+
+	seen := make(map[string]struct{}, len(discovered)+len(AIDs))
+	ordered := make([][]byte, 0, len(discovered)+len(AIDs))
+	for _, info := range discovered {
+		aid := info.AID
+		if len(aid) == 0 && info.AIDHex != "" {
+			if decoded, err := hex.DecodeString(info.AIDHex); err == nil {
+				aid = decoded
+			}
+		}
+		if len(aid) == 0 {
+			continue
+		}
+		key := strings.ToUpper(hex.EncodeToString(aid))
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		ordered = append(ordered, append([]byte(nil), aid...))
+	}
+	if len(ordered) == 0 {
+		return aidScanPlan{Policy: aidScanPolicyFullStatic, AIDs: cloneAIDList(AIDs)}
+	}
+	for _, aid := range AIDs {
+		key := strings.ToUpper(hex.EncodeToString(aid))
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		ordered = append(ordered, append([]byte(nil), aid...))
+	}
+	return aidScanPlan{Policy: aidScanPolicyDiscoveredFirst, AIDs: ordered}
 }
 
 // getEffectiveAIDs 返回应被遍历的 AID 列表
@@ -807,17 +853,20 @@ func (m *Manager) logWriteOperationHold(operation string, started time.Time) {
 }
 
 // forEachEUICC 遍历所有可用的 eUICC，对每个唯一 EID 调用回调函数。
-// 每次从静态候选 AID 重新扫描；命中可用 AID 后停止，eSTK Max 的 SE0/SE1 例外。
+// 优先尝试已发现的 AID，再按静态候选 AID 顺序回退；命中可用 AID 后停止，eSTK Max 的 SE0/SE1 例外。
 // 回调参数: client=已打开的 LPA 客户端, aid=当前 AID, eidStr=当前 EID 字符串
 func (m *Manager) forEachEUICC(fn func(client *lpa.Client, aid []byte, eidStr string) error) error {
-	// 读请求在写操作进行中采用排队等待策略，超时才返回 busy。
+	// 读请求在写操作进行中采用排队等待策略，超时才返回 busy；获取读计数后在整个扫描期间保持，
+	// 避免写操作在多 AID 扫描中途穿插导致逻辑通道冲突。
 	writeWaitStarted := time.Now()
-	if err := m.waitForNoWriteOperation(); err != nil {
+	releaseRead, err := m.acquireReadOperation()
+	if err != nil {
 		logger.Warn("eSIM 读操作等待写锁超时",
 			"device", m.deviceID,
 			"wait_ms", time.Since(writeWaitStarted).Milliseconds())
 		return err
 	}
+	defer releaseRead()
 	if waited := time.Since(writeWaitStarted); waited > 100*time.Millisecond {
 		logger.Debug("eSIM 读操作已等待写锁释放",
 			"device", m.deviceID,
@@ -862,9 +911,114 @@ func (m *Manager) forEachEUICC(fn func(client *lpa.Client, aid []byte, eidStr st
 	return fmt.Errorf("未发现任何 eUICC")
 }
 
+// opDoneLocked 返回当前操作通知 channel；调用方必须持有 m.opMu。
+func (m *Manager) opDoneLocked() chan struct{} {
+	if m.opDone == nil {
+		m.opDone = make(chan struct{})
+	}
+	return m.opDone
+}
+
+// notifyOpDoneLocked 替换并关闭旧的 opDone channel 以广播唤醒所有等待方。
+// 调用方必须持有 m.opMu（并在释放 m.opMu 前调用），确保绝不会并发重复 close。
+func (m *Manager) notifyOpDoneLocked() {
+	old := m.opDone
+	m.opDone = make(chan struct{})
+	if old != nil {
+		close(old)
+	}
+}
+
+func (m *Manager) hasActiveWriteOperation() bool {
+	m.opMu.Lock()
+	active := m.writeActive
+	m.opMu.Unlock()
+	return active
+}
+
+func (m *Manager) acquireReadOperation() (func(), error) {
+	m.opMu.Lock()
+	if !m.writeActive && m.waitingWriters == 0 {
+		m.activeReads++
+		m.opMu.Unlock()
+		return m.makeReadReleaser(), nil
+	}
+	timeout := m.readQueueWaitTimeout
+	if timeout <= 0 {
+		timeout = defaultReadQueueWaitTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for m.writeActive || m.waitingWriters > 0 {
+		done := m.opDoneLocked()
+		m.opMu.Unlock()
+		select {
+		case <-done:
+			m.opMu.Lock()
+		case <-timer.C:
+			return nil, ErrOperationInProgress
+		}
+	}
+	m.activeReads++
+	m.opMu.Unlock()
+	return m.makeReadReleaser(), nil
+}
+
+func (m *Manager) makeReadReleaser() func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.opMu.Lock()
+			if m.activeReads > 0 {
+				m.activeReads--
+			}
+			if m.activeReads == 0 {
+				m.notifyOpDoneLocked()
+			}
+			m.opMu.Unlock()
+		})
+	}
+}
+
 func (m *Manager) waitForNoWriteOperation() error {
-	// 快路径：锁空闲则直接返回
-	if m.opMu.TryLock() {
+	release, err := m.acquireReadOperation()
+	if err != nil {
+		return err
+	}
+	release()
+	return nil
+}
+
+func (m *Manager) lockWriteOperation(operation string) func() {
+	m.opMu.Lock()
+	m.waitingWriters++
+	for m.writeActive || m.activeReads > 0 {
+		done := m.opDoneLocked()
+		m.opMu.Unlock()
+		<-done
+		m.opMu.Lock()
+	}
+	m.waitingWriters--
+	m.writeActive = true
+	m.opMu.Unlock()
+
+	started := time.Now()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.logWriteOperationHold(operation, started)
+			m.opMu.Lock()
+			m.writeActive = false
+			m.notifyOpDoneLocked()
+			m.opMu.Unlock()
+		})
+	}
+}
+
+func (m *Manager) acquireOperationLock() error {
+	m.opMu.Lock()
+	if !m.writeActive && m.activeReads == 0 {
+		m.writeActive = true
 		m.opMu.Unlock()
 		return nil
 	}
@@ -874,44 +1028,27 @@ func (m *Manager) waitForNoWriteOperation() error {
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	for {
-		select {
-		case <-m.opDone:
-			// 写操作已发出完成通知，尝试确认锁已释放
-			if m.opMu.TryLock() {
-				m.opMu.Unlock()
-				return nil
-			}
-		case <-timer.C:
-			return ErrOperationInProgress
-		}
-	}
-}
-
-func (m *Manager) acquireOperationLock() error {
-	if m.opMu.TryLock() {
-		return nil
-	}
-	timeout := m.readQueueWaitTimeout
-	if timeout <= 0 {
-		timeout = defaultReadQueueWaitTimeout
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	for {
-		done := m.opDone
-		if done == nil {
-			done = make(chan struct{})
-		}
+	m.waitingWriters++
+	for m.writeActive || m.activeReads > 0 {
+		done := m.opDoneLocked()
+		m.opMu.Unlock()
 		select {
 		case <-done:
-			if m.opMu.TryLock() {
-				return nil
-			}
+			m.opMu.Lock()
 		case <-timer.C:
+			m.opMu.Lock()
+			m.waitingWriters--
+			if m.waitingWriters == 0 && !m.writeActive {
+				m.notifyOpDoneLocked()
+			}
+			m.opMu.Unlock()
 			return ErrOperationInProgress
 		}
 	}
+	m.waitingWriters--
+	m.writeActive = true
+	m.opMu.Unlock()
+	return nil
 }
 
 func (m *Manager) lockOperation(operation string) (func(), error) {
@@ -919,22 +1056,16 @@ func (m *Manager) lockOperation(operation string) (func(), error) {
 		return nil, err
 	}
 	started := time.Now()
+	var once sync.Once
 	return func() {
-		m.logWriteOperationHold(operation, started)
-		m.opMu.Unlock()
-		m.notifyWriteDone()
+		once.Do(func() {
+			m.logWriteOperationHold(operation, started)
+			m.opMu.Lock()
+			m.writeActive = false
+			m.notifyOpDoneLocked()
+			m.opMu.Unlock()
+		})
 	}, nil
-}
-
-// notifyWriteDone 通知所有等待写操作完成的读方。
-// 必须在 opMu.Unlock() 之后立即调用。
-func (m *Manager) notifyWriteDone() {
-	// 关闭旧 channel（广播通知），并新建一个供下次写操作使用
-	old := m.opDone
-	m.opDone = make(chan struct{})
-	if old != nil {
-		close(old)
-	}
 }
 
 func (m *Manager) emitSwitchPhase(operation SwitchOperation, token uint64, phase SwitchPhase) {
@@ -1360,6 +1491,54 @@ func (m *Manager) clearHardwareDiscoveryCachesLocked() {
 	m.overviewLastErr = nil
 	m.chipInfoCache = nil
 	m.discoveredEUICCs = nil
+	m.nonEUICCByICCID = nil
+}
+
+func isPhysicalSIMNotEUICCError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "未发现任何 euicc") &&
+		strings.Contains(msg, "at+ccho") &&
+		strings.Contains(msg, "error")
+}
+
+func (m *Manager) currentICCIDForCache() string {
+	if m == nil || m.iccidProvider == nil {
+		return ""
+	}
+	return normalizeICCIDValue(m.iccidProvider())
+}
+
+func (m *Manager) cachedNonEUICCError(iccid string) error {
+	if m == nil || iccid == "" {
+		return nil
+	}
+	m.cacheMu.RLock()
+	defer m.cacheMu.RUnlock()
+	if m.nonEUICCByICCID == nil {
+		return nil
+	}
+	return m.nonEUICCByICCID[iccid]
+}
+
+func (m *Manager) setNonEUICCError(iccid string, err error) {
+	if m == nil || iccid == "" {
+		return
+	}
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if err == nil {
+		delete(m.nonEUICCByICCID, iccid)
+		return
+	}
+	if m.nonEUICCByICCID == nil {
+		m.nonEUICCByICCID = make(map[string]error)
+	} else if len(m.nonEUICCByICCID) >= 32 {
+		m.nonEUICCByICCID = make(map[string]error)
+	}
+	m.nonEUICCByICCID[iccid] = err
 }
 
 func (m *Manager) shouldSuppressOverviewReload() bool {
@@ -1476,11 +1655,16 @@ func (m *Manager) patchCachedActiveProfile(targetICCID string, aidHex string) bo
 		return false
 	}
 
+	targetEID := strings.TrimSpace(m.overviewCache.Profiles[targetGroupIndex].EID)
 	patched := false
 	for gi := range m.overviewCache.Profiles {
 		group := &m.overviewCache.Profiles[gi]
+		// 仅更新目标 eUICC 分组（以及同 EID 的不同 AID 别名分组），避免破坏双 SE（如 eSTK Max SE0/SE1）的独立状态。
+		if gi != targetGroupIndex && (targetEID == "" || strings.TrimSpace(group.EID) != targetEID) {
+			continue
+		}
 		for pi := range group.Profiles {
-			isTarget := isTargetICCIDActive(target, group.Profiles[pi].ICCID)
+			isTarget := gi == targetGroupIndex && isTargetICCIDActive(target, group.Profiles[pi].ICCID)
 			if isTarget {
 				group.Profiles[pi].State = int(sgp22.ProfileEnabled)
 				group.Profiles[pi].StateText = "已启用"
@@ -1501,6 +1685,10 @@ func (m *Manager) loadOverview() (*EsimOverview, error) {
 	if cached := m.cachedOverview(); cached != nil {
 		return cloneOverview(cached), nil
 	}
+	iccid := m.currentICCIDForCache()
+	if cachedErr := m.cachedNonEUICCError(iccid); cachedErr != nil {
+		return nil, cachedErr
+	}
 	m.cacheMu.RLock()
 	generation := m.overviewGeneration
 	m.cacheMu.RUnlock()
@@ -1509,6 +1697,9 @@ func (m *Manager) loadOverview() (*EsimOverview, error) {
 		if cached := m.cachedOverview(); cached != nil {
 			return cloneOverview(cached), nil
 		}
+		if cachedErr := m.cachedNonEUICCError(iccid); cachedErr != nil {
+			return nil, cachedErr
+		}
 		loader := m.overviewLoader
 		if loader == nil {
 			loader = m.loadOverviewFresh
@@ -1516,7 +1707,13 @@ func (m *Manager) loadOverview() (*EsimOverview, error) {
 		overview, loadErr := loader()
 		if loadErr != nil {
 			m.setOverviewCache(nil, loadErr, generation)
+			if iccid != "" && isPhysicalSIMNotEUICCError(loadErr) {
+				m.setNonEUICCError(iccid, loadErr)
+			}
 			return nil, loadErr
+		}
+		if iccid != "" {
+			m.setNonEUICCError(iccid, nil)
 		}
 		m.setOverviewCache(overview, nil, generation)
 		return cloneOverview(overview), nil
@@ -1795,6 +1992,7 @@ func (m *Manager) RefreshOverview() error {
 	m.overviewCache = nil
 	m.overviewLastErr = nil
 	m.discoveredEUICCs = nil
+	m.nonEUICCByICCID = nil
 	if !hasReusableChipProductInfo(m.chipInfoCache) {
 		m.chipInfoCache = nil
 	}
@@ -2057,8 +2255,7 @@ func (m *Manager) SwitchProfile(ctx context.Context, targetICCID string, aidHex 
 func (m *Manager) SwitchProfileWithResult(ctx context.Context, targetICCID string, aidHex string) (SwitchProfileResult, error) {
 	const operation = SwitchOperationEnableProfile
 	result := SwitchProfileResult{TargetICCID: targetICCID}
-	m.opMu.Lock()
-	writeStarted := time.Now()
+	unlockWrite := m.lockWriteOperation("switch_profile")
 	switchSucceeded := false
 	switchStarted := false
 	var switchToken uint64
@@ -2067,9 +2264,7 @@ func (m *Manager) SwitchProfileWithResult(ctx context.Context, targetICCID strin
 		if !switchSucceeded {
 			m.emitSwitchPhase(operation, switchToken, SwitchPhaseFailed)
 		}
-		m.logWriteOperationHold("switch_profile", writeStarted)
-		m.opMu.Unlock()
-		m.notifyWriteDone()
+		unlockWrite()
 		if !switchSucceeded && switchStarted && m.onSwitchFailed != nil {
 			m.onSwitchFailed(operation, switchToken, switchFailureErr)
 		}
@@ -2203,8 +2398,7 @@ func (m *Manager) SwitchProfileWithResult(ctx context.Context, targetICCID strin
 // aidHex 可选，前端已知时直接传入可跳过全量 AID 遍历。
 func (m *Manager) DisableProfile(ctx context.Context, targetICCID string, aidHex string) error {
 	const operation = SwitchOperationDisableProfile
-	m.opMu.Lock()
-	writeStarted := time.Now()
+	unlockWrite := m.lockWriteOperation("disable_profile")
 	disableSucceeded := false
 	disableStarted := false
 	var switchToken uint64
@@ -2213,9 +2407,7 @@ func (m *Manager) DisableProfile(ctx context.Context, targetICCID string, aidHex
 		if !disableSucceeded {
 			m.emitSwitchPhase(operation, switchToken, SwitchPhaseFailed)
 		}
-		m.logWriteOperationHold("disable_profile", writeStarted)
-		m.opMu.Unlock()
-		m.notifyWriteDone()
+		unlockWrite()
 		if !disableSucceeded && disableStarted && m.onSwitchFailed != nil {
 			m.onSwitchFailed(operation, switchToken, switchFailureErr)
 		}
@@ -2958,13 +3150,8 @@ func (m *Manager) ListNotifications(aidHex string) ([]NotificationItem, error) {
 }
 
 func (m *Manager) RetryNotification(sequenceNumber int64, aidHex string) error {
-	m.opMu.Lock()
-	writeStarted := time.Now()
-	defer func() {
-		m.logWriteOperationHold("retry_notification", writeStarted)
-		m.opMu.Unlock()
-		m.notifyWriteDone()
-	}()
+	unlockWrite := m.lockWriteOperation("retry_notification")
+	defer unlockWrite()
 	if sequenceNumber <= 0 {
 		return NewNotificationError(NotificationErrorInvalidSequence, fmt.Sprintf("无效的通知序号 %d", sequenceNumber), nil)
 	}
@@ -2972,6 +3159,40 @@ func (m *Manager) RetryNotification(sequenceNumber int64, aidHex string) error {
 	if err != nil {
 		return err
 	}
+	if len(targetAID) > 0 {
+		return m.retryNotificationOnAID(sequenceNumber, targetAID)
+	}
+	// aidHex 为空时按候选 AID（优先已发现 AID）逐一查找并重试目标通知，避免传入 nil AID。
+	var lastOpenErr error
+	var openedAny bool
+	var lastNotFoundErr error
+	for _, candidateAID := range m.notificationCandidateAIDs() {
+		err := m.retryNotificationOnAID(sequenceNumber, candidateAID)
+		if err == nil {
+			return nil
+		}
+		var notifErr *NotificationError
+		if errors.As(err, &notifErr) && notifErr.Code == NotificationErrorNotFound {
+			openedAny = true
+			lastNotFoundErr = err
+			continue
+		}
+		if strings.Contains(err.Error(), "创建 LPA client 失败") {
+			lastOpenErr = err
+			continue
+		}
+		return err
+	}
+	if openedAny && lastNotFoundErr != nil {
+		return lastNotFoundErr
+	}
+	if lastOpenErr != nil {
+		return lastOpenErr
+	}
+	return NewNotificationError(NotificationErrorNotFound, fmt.Sprintf("通知 %d 不存在", sequenceNumber), nil)
+}
+
+func (m *Manager) retryNotificationOnAID(sequenceNumber int64, targetAID []byte) error {
 	client, err := m.createLPAWithAID(targetAID)
 	if err != nil {
 		return NewNotificationError(NotificationErrorInternal, fmt.Sprintf("创建 LPA client 失败: %v", err), err)
@@ -3013,13 +3234,10 @@ func (m *Manager) DownloadProfile(ctx context.Context, aidHex, smdp, matchingID,
 		}
 	}
 	result := DownloadProfileResult{}
-	m.opMu.Lock()
-	writeStarted := time.Now()
+	unlockWrite := m.lockWriteOperation("download_profile")
 	defer func() {
-		m.logWriteOperationHold("download_profile", writeStarted)
 		m.downloadCtx.Store(nil)
-		m.opMu.Unlock()
-		m.notifyWriteDone()
+		unlockWrite()
 	}()
 	m.downloadCtx.Store(&ctx)
 	var client *lpa.Client
@@ -3133,7 +3351,11 @@ func (m *Manager) DownloadProfile(ctx context.Context, aidHex, smdp, matchingID,
 			report("notify", "安装结果异常，正在确认并发送下载通知...", 90)
 			m.closeLPAClientForOperation("download_profile_finalize_error", client)
 			client = nil
-			if recovered, ok := m.recoverDownloadInstallFinalizeError(ctx, targetAID, preDownloadNotifications, err); ok {
+			finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), 45*time.Second)
+			m.downloadCtx.Store(&finalizeCtx)
+			recovered, ok := m.recoverDownloadInstallFinalizeError(finalizeCtx, targetAID, preDownloadNotifications, err)
+			cancelFinalize()
+			if ok {
 				result = recovered
 				m.invalidateOverviewCache("download_profile_recovered")
 				m.beginOverviewReloadSuppression(postDownloadOverviewSettleDelay)
@@ -3235,13 +3457,8 @@ func imeiLuhnCheckDigit(base string) byte {
 // RenameProfile 修改指定 ICCID 的 eSIM profile 名称（Nickname）
 // aidHex 可选，前端已知时直接传入可跳过全量 AID 遍历
 func (m *Manager) RenameProfile(targetICCID string, newName string, aidHex string) error {
-	m.opMu.Lock()
-	writeStarted := time.Now()
-	defer func() {
-		m.logWriteOperationHold("rename_profile", writeStarted)
-		m.opMu.Unlock()
-		m.notifyWriteDone()
-	}()
+	unlockWrite := m.lockWriteOperation("rename_profile")
+	defer unlockWrite()
 
 	iccid, err := sgp22.NewICCID(targetICCID)
 	if err != nil {
@@ -3287,13 +3504,8 @@ func (m *Manager) RenameProfile(targetICCID string, newName string, aidHex strin
 // DeleteProfile 删除指定 ICCID 的 eSIM profile
 // aidHex 可选，前端已知时直接传入可跳过全量 AID 遍历
 func (m *Manager) DeleteProfile(targetICCID string, aidHex string) (DeleteProfileResult, error) {
-	m.opMu.Lock()
-	writeStarted := time.Now()
-	defer func() {
-		m.logWriteOperationHold("delete_profile", writeStarted)
-		m.opMu.Unlock()
-		m.notifyWriteDone()
-	}()
+	unlockWrite := m.lockWriteOperation("delete_profile")
+	defer unlockWrite()
 
 	result := DeleteProfileResult{}
 	iccid, err := sgp22.NewICCID(targetICCID)

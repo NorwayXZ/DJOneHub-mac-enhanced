@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -340,40 +342,144 @@ func (a *app) runModuleSetup() {
 		return
 	}
 	a.setModuleSetup(moduleSetupStatus{State: "restarting", Summary: "模块正在重启并重新识别", BackupPath: backupPath})
+	startedAt := time.Now()
+	savePendingModuleSetup(original, backupPath, startedAt)
 	if _, err := a.runATCommand("AT+CFUN=1,1", 4*time.Second); err != nil {
+		clearPendingModuleSetup()
 		a.setModuleSetup(moduleSetupStatus{State: "failed", Summary: "模块重启命令失败", Detail: err.Error(), BackupPath: backupPath})
 		return
 	}
 	a.markUSBATDetached("first-use module setup reboot")
 	// The module keeps its old USB layout for a few seconds after CFUN=1,1;
 	// checking right away reads the old interfaces and wrongly rolls back.
-	time.Sleep(moduleSetupRebootSettle)
-	lastErr := errors.New("模块没有在 120 秒内重新出现")
-	for deadline := time.Now().Add(120 * time.Second); time.Now().Before(deadline); time.Sleep(3 * time.Second) {
-		if err := a.ensureUSBAT(); err != nil {
-			lastErr = err
-			continue
-		}
-		imsResponse, imsErr := a.runATCommand(`AT+QCFG="ims"`, 4*time.Second)
-		imsConfig, volteCapability, imsParseErr := parseIMSConfiguration(imsResponse)
-		if imsErr != nil || imsParseErr != nil || imsConfig != 1 || volteCapability != 1 {
-			lastErr = errors.New("IMS 尚未就绪：" + firstNonEmpty(errString(imsErr), errString(imsParseErr), imsResponse))
-			continue
-		}
-		a.setModuleSetup(moduleSetupStatus{State: "verifying", Summary: "正在验证 4G、短信与通话路由", BackupPath: backupPath})
-		// The audio (ADB) interface can enumerate a little after the AT port.
-		if err := a.ensureModuleVoiceRouteBudgeted(35 * time.Second); err != nil {
-			lastErr = err
-			continue
-		}
-		a.stopModuleVoiceRoute()
-		a.setModuleSetup(moduleSetupStatus{State: "ready", Summary: "通话支持已启用，可直接使用", BackupPath: backupPath})
-		return
-	}
-	a.rollbackModuleSetup(original, backupPath, "通话路由验证失败："+lastErr.Error())
+	// In fleet mode the supervisor replaces this worker when the USB session
+	// changes; verifyAndFinalizeModuleSetup exits cleanly on ctx cancellation
+	// so the new worker adopts verification/rollback from disk.
+	a.verifyAndFinalizeModuleSetup(a.proxy.lifecycle, original, backupPath, startedAt)
 }
 
 // moduleSetupRebootSettle is how long the module needs to actually drop off
+
+type pendingModuleSetupState struct {
+	Original   usbComposition `json:"original"`
+	BackupPath string         `json:"backup_path"`
+	StartedAt  time.Time      `json:"started_at"`
+}
+
+func pendingModuleSetupPath() string {
+	return moduleStatePath("module-setup-pending.json")
+}
+
+func savePendingModuleSetup(original usbComposition, backupPath string, startedAt time.Time) {
+	path := pendingModuleSetupPath()
+	if path == "" {
+		return
+	}
+	b, err := json.Marshal(pendingModuleSetupState{
+		Original:   original,
+		BackupPath: backupPath,
+		StartedAt:  startedAt.UTC(),
+	})
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	_ = writeFileAtomicPrivate(path, b)
+}
+
+func clearPendingModuleSetup() {
+	if path := pendingModuleSetupPath(); path != "" {
+		_ = os.Remove(path)
+	}
+}
+
+func loadPendingModuleSetup() (pendingModuleSetupState, bool) {
+	path := pendingModuleSetupPath()
+	if path == "" {
+		return pendingModuleSetupState{}, false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return pendingModuleSetupState{}, false
+	}
+	var st pendingModuleSetupState
+	if json.Unmarshal(b, &st) != nil || st.StartedAt.IsZero() || !st.Original.isRecoverable() {
+		clearPendingModuleSetup()
+		return pendingModuleSetupState{}, false
+	}
+	if time.Since(st.StartedAt) > 10*time.Minute {
+		clearPendingModuleSetup()
+		return pendingModuleSetupState{}, false
+	}
+	return st, true
+}
+
+// resumePendingModuleSetup adopts post-reboot verification and automatic
+// USBCFG rollback after a fleet worker restarts for the new USB session.
+func (a *app) resumePendingModuleSetup(ctx context.Context) {
+	if a.demo || a.modem != nil {
+		return
+	}
+	st, ok := loadPendingModuleSetup()
+	if !ok {
+		return
+	}
+	if !a.waitModuleOperation(15 * time.Second) {
+		log.Printf("module setup resume skipped: module busy")
+		return
+	}
+	defer a.moduleOperationMu.Unlock()
+	log.Printf("module setup: resuming post-reboot verification after worker restart")
+	a.setModuleSetup(moduleSetupStatus{State: "restarting", Summary: "模块重启完成，正在恢复通话路由验证", BackupPath: st.BackupPath})
+	a.verifyAndFinalizeModuleSetup(ctx, st.Original, st.BackupPath, st.StartedAt)
+}
+
+func (a *app) verifyAndFinalizeModuleSetup(ctx context.Context, original usbComposition, backupPath string, startedAt time.Time) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if wait := moduleSetupRebootSettle - time.Since(startedAt); wait > 0 {
+		select {
+		case <-ctx.Done():
+			return // supervisor stopping worker during USB re-enumeration; new worker resumes
+		case <-time.After(wait):
+		}
+	}
+	lastErr := errors.New("模块没有在 120 秒内重新出现")
+	deadline := startedAt.Add(moduleSetupRebootSettle + 120*time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return // keep pending state for the replacement worker
+		}
+		if err := a.ensureUSBAT(); err != nil {
+			lastErr = err
+		} else {
+			imsResponse, imsErr := a.runATCommand(`AT+QCFG="ims"`, 4*time.Second)
+			imsConfig, volteCapability, imsParseErr := parseIMSConfiguration(imsResponse)
+			if imsErr != nil || imsParseErr != nil || imsConfig != 1 || volteCapability != 1 {
+				lastErr = errors.New("IMS 尚未就绪：" + firstNonEmpty(errString(imsErr), errString(imsParseErr), imsResponse))
+			} else {
+				a.setModuleSetup(moduleSetupStatus{State: "verifying", Summary: "正在验证 4G、短信与通话路由", BackupPath: backupPath})
+				// The audio (ADB) interface can enumerate a little after the AT port.
+				if err := a.ensureModuleVoiceRouteBudgeted(35 * time.Second); err != nil {
+					lastErr = err
+				} else {
+					a.stopModuleVoiceRoute()
+					clearPendingModuleSetup()
+					a.setModuleSetup(moduleSetupStatus{State: "ready", Summary: "通话支持已启用，可直接使用", BackupPath: backupPath})
+					return
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+	clearPendingModuleSetup()
+	a.rollbackModuleSetup(original, backupPath, "通话路由验证失败："+lastErr.Error())
+}
 // USB after AT+CFUN=1,1.
 var moduleSetupRebootSettle = 15 * time.Second
 
