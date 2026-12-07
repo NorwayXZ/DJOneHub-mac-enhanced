@@ -43,7 +43,8 @@ jobs:
           fi
           gh release upload "$TAG" dist/*.dmg dist/*.dmg.sha256 dist/DJOneHub-macOS-universal-update.zip dist/DJOneHub-macOS-universal-update.zip.sha256 --clobber
   windows:
-    needs: release
+    # Independent of the macOS job: hosted macOS runners are sometimes out of
+    # capacity, and the Windows installer should still ship.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,4 +75,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create $env:TAG --prerelease --generate-notes; if ($LASTEXITCODE -ne 0) { gh release view $env:TAG *> $null } }
           gh release upload $env:TAG (Get-ChildItem dist\windows\DJOneHub-Windows-Setup-*.exe*).FullName --clobber
