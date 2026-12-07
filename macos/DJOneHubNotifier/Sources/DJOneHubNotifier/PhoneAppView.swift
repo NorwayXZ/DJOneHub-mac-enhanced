@@ -1104,6 +1104,7 @@ private enum ThreadItem: Identifiable {
 
 private struct MessagesView: View {
     @EnvironmentObject private var calls: CallCenter
+    @EnvironmentObject private var contacts: ContactStore
     @Binding var pendingRecipient: String?
     @State private var received: [SMSMessage] = []
     @State private var sent: [SentSMS] = []
@@ -1118,6 +1119,8 @@ private struct MessagesView: View {
     @State private var cardCapability: CardCapability?
     @State private var showingQRSMS = false
     @State private var readMarks: [String: Double] = SMSReadMarks.get() ?? [:]
+    @State private var search = ""
+    @State private var telegramOn = false
 
     private var conversations: [Conversation] {
         var latest: [String: (sender: String, content: String, date: Date)] = [:]
@@ -1163,6 +1166,22 @@ private struct MessagesView: View {
                 return conversation
             }
             .sorted { $0.lastTime > $1.lastTime }
+    }
+
+    /// Conversations matching the search box: name, number, any message text or code.
+    private var shownConversations: [Conversation] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return conversations }
+        let hits = Set(
+            received.filter { $0.content.lowercased().contains(query) || ($0.code ?? "").contains(query) }
+                .map { smsThreadKey($0.sender) }
+            + sent.filter { $0.content.lowercased().contains(query) }.map { smsThreadKey($0.phone) }
+        )
+        return conversations.filter {
+            hits.contains($0.key)
+                || $0.sender.lowercased().contains(query)
+                || contacts.displayName(for: $0.sender).lowercased().contains(query)
+        }
     }
 
     private func latestReceived(forKey key: String) -> SMSMessage? {
@@ -1219,18 +1238,6 @@ private struct MessagesView: View {
                         .lineLimit(1)
                 }
                 Button {
-                    showingQRSMS = true
-                } label: {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.body.weight(.semibold))
-                }
-                .buttonStyle(.plain)
-                .help(L10n.t("扫码发短信（如谷歌登录验证）"))
-                .sheet(isPresented: $showingQRSMS, onDismiss: { Task { await load() } }) {
-                    QRSMSSheet(ownNumber: ownNumber, capability: cardCapability)
-                        .environmentObject(calls)
-                }
-                Button {
                     composerRecipient = ""
                     showingComposer = true
                 } label: {
@@ -1240,14 +1247,6 @@ private struct MessagesView: View {
                 .buttonStyle(.plain)
                 .help(L10n.t("撰写新短信"))
                 Button {
-                    showingClearSMSConfirmation = true
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .buttonStyle(.plain)
-                .help(L10n.t("清空全部短信"))
-                Button {
                     Task { await load() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -1255,69 +1254,67 @@ private struct MessagesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(loading)
+                .help(L10n.t("刷新"))
+                Menu {
+                    Toggle(L10n.t("读取后自动清理模块短信"), isOn: autoCleanupBinding)
+                    Divider()
+                    Button(L10n.t("清空全部短信…"), role: .destructive) {
+                        showingClearSMSConfirmation = true
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body.weight(.semibold))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(L10n.t("更多"))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
             Divider()
 
-            Toggle(L10n.t("读取后自动清理模块短信"), isOn: autoCleanupBinding)
-                .font(.caption)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-
-            Divider()
-
             if let capability = cardCapability, capability.dataOnly {
                 CardCapabilityBanner(capability: capability)
-                    .padding(.horizontal, 12).padding(.top, 10)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                Divider()
             }
 
-            if let sender = selected {
-                ThreadView(
-                    sender: sender,
-                    items: threadItems(for: sender),
-                    onBack: { selected = nil },
-                    onSend: send
-                )
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(conversations) { conversation in
-                            Button {
-                                open(conversation.sender)
-                            } label: {
-                                ConversationRow(conversation: conversation)
-                            }
-                            .buttonStyle(.plain)
-                            Divider().padding(.leading, 76)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                .overlay {
-                    if conversations.isEmpty {
+            HStack(spacing: 0) {
+                conversationList
+                    .frame(width: 300)
+                Divider()
+                Group {
+                    if let sender = selected {
+                        ThreadView(
+                            sender: sender,
+                            module: latestReceived(forKey: smsThreadKey(sender))?.moduleName,
+                            telegramOn: telegramOn,
+                            items: threadItems(for: sender),
+                            onSend: send
+                        )
+                        .id(smsThreadKey(sender))
+                    } else {
                         VStack(spacing: 8) {
-                            Image(systemName: "message.fill")
-                                .font(.system(size: 28))
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 30))
+                                .foregroundStyle(.tertiary)
+                            Text(L10n.t("在左边选一条短信查看"))
+                                .font(.callout)
                                 .foregroundStyle(.secondary)
-                            Text(L10n.t("暂无短信"))
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                            if cardCapability?.dataOnly == true {
-                                Text(L10n.t("当前号码是流量卡，不会收到短信"))
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .task {
             guard !DJOneHubAPI.reviewSafe else { return }
             if let identity = try? await calls.apiClient.simIdentity() { ownNumber = identity.phoneNumber }
             if let status = try? await calls.apiClient.smsStatus() { autoCleanupME = status.autoCleanupME }
+            if let forward = try? await calls.apiClient.smsForwardSettings() { telegramOn = forward.telegramConfigured }
             var round = 0
             while !Task.isCancelled {
                 if round % 6 == 0, let modem = try? await calls.apiClient.modemStatus() {
@@ -1372,6 +1369,82 @@ private struct MessagesView: View {
         }
     }
 
+    private var conversationList: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField(L10n.t("搜索短信或验证码"), text: $search)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                    if !search.isEmpty {
+                        Button { search = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                Button {
+                    showingQRSMS = true
+                } label: {
+                    Text(L10n.t("扫码")).font(.system(size: 13, weight: .medium))
+                        .padding(.horizontal, 11).padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.secondary.opacity(0.3)))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L10n.t("扫码发短信（如谷歌登录验证）"))
+                .sheet(isPresented: $showingQRSMS, onDismiss: { Task { await load() } }) {
+                    QRSMSSheet(ownNumber: ownNumber, capability: cardCapability)
+                        .environmentObject(calls)
+                }
+            }
+            .padding(10)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(shownConversations) { conversation in
+                        Button {
+                            open(conversation.sender)
+                        } label: {
+                            ConversationRow(
+                                conversation: conversation,
+                                selected: selected.map(smsThreadKey) == conversation.key
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(8)
+            }
+            .overlay {
+                if shownConversations.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: search.isEmpty ? "message.fill" : "magnifyingglass")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.secondary)
+                        Text(search.isEmpty ? L10n.t("暂无短信") : L10n.t("没有找到"))
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                        if search.isEmpty, cardCapability?.dataOnly == true {
+                            Text(L10n.t("当前号码是流量卡，不会收到短信"))
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .padding()
+                }
+            }
+        }
+    }
+
     private func open(_ sender: String) {
         selected = sender
         SMSReadMarks.mark(smsThreadKey(sender))
@@ -1398,6 +1471,9 @@ private struct MessagesView: View {
             if SMSReadMarks.get() == nil {
                 SMSReadMarks.markAll(Array(Set(received.map { smsThreadKey($0.sender) })))
                 readMarks = SMSReadMarks.get() ?? [:]
+            }
+            if selected == nil, let first = conversations.first {
+                selected = first.sender
             }
             if let selected {
                 SMSReadMarks.mark(smsThreadKey(selected))
@@ -1892,50 +1968,47 @@ private struct ComposeMessageView: View {
 private struct ConversationRow: View {
     @EnvironmentObject private var contacts: ContactStore
     let conversation: Conversation
+    var selected = false
+
+    private var preview: String {
+        guard let code = conversation.code else { return conversation.lastContent }
+        return L10n.t("验证码") + " " + code + " · " + conversation.lastContent
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Circle()
-                .fill(conversation.unread ? Color.accentColor : .clear)
-                .frame(width: 9, height: 9)
-                .padding(.top, 20)
-            ContactAvatarView(
-                photoData: contacts.contact(for: conversation.sender)?.photoData,
-                name: contacts.displayName(for: conversation.sender),
-                size: 46
-            )
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(contacts.displayName(for: conversation.sender))
-                        .font(.system(size: 15, weight: .semibold))
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if conversation.unread && !selected {
+                    Circle().fill(Color.accentColor).frame(width: 8, height: 8)
+                }
+                Text(contacts.displayName(for: conversation.sender))
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .lineLimit(1)
+                if let module = conversation.module {
+                    Text(module).font(.caption2.weight(.medium))
+                        .foregroundStyle(selected ? Color.white.opacity(0.85) : .secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background((selected ? Color.white : Color.secondary).opacity(selected ? 0.2 : 0.12), in: Capsule())
                         .lineLimit(1)
-                    if let module = conversation.module {
-                        Text(module).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                    }
-                    Spacer(minLength: 8)
-                    Text(smsListTime(conversation.lastTime))
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.tertiary)
                 }
-                HStack(alignment: .top, spacing: 8) {
-                    Text(smsCodeHighlighted(conversation.lastContent, code: conversation.code))
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if let code = conversation.code {
-                        CodeChip(code: code)
-                    }
-                }
+                Spacer(minLength: 6)
+                Text(smsListTime(conversation.lastTime))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(selected ? Color.white.opacity(0.85) : .secondary)
             }
+            Text(preview)
+                .font(.system(size: 13))
+                .foregroundStyle(selected ? Color.white.opacity(0.9) : .secondary)
+                .lineLimit(1)
         }
+        .foregroundStyle(selected ? Color.white : Color.primary)
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(selected ? Color.accentColor : Color.clear)
+        )
         .contentShape(Rectangle())
     }
 }
@@ -1964,61 +2037,89 @@ private struct CodeChip: View {
 private struct ThreadView: View {
     @EnvironmentObject private var contacts: ContactStore
     let sender: String
+    let module: String?
+    let telegramOn: Bool
     let items: [ThreadItem]
-    let onBack: () -> Void
     let onSend: (String, String) async -> Bool
     @State private var draft = ""
     @State private var sending = false
 
+    /// The newest received message, when it carries a code: shown big on top.
+    private var codeItem: (id: String, code: String)? {
+        guard let last = items.last(where: { !$0.isSent }),
+              case let .received(message) = last,
+              let code = message.code, !code.isEmpty else { return nil }
+        return (last.id, code)
+    }
+
+    private var name: String { contacts.displayName(for: sender) }
+
+    private var subtitle: String {
+        var parts: [String] = []
+        if name != sender { parts.append(sender) }
+        if let module { parts.append(module) }
+        return parts.joined(separator: " · ")
+    }
+
+    private var canSend: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !sending
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                VStack(spacing: 3) {
-                    ContactAvatarView(
-                        photoData: contacts.contact(for: sender)?.photoData,
-                        name: contacts.displayName(for: sender),
-                        size: 40
-                    )
-                    Text(contacts.displayName(for: sender))
-                        .font(.system(size: 12, weight: .medium))
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name)
+                        .font(.system(size: 17, weight: .semibold))
                         .lineLimit(1)
-                }
-                HStack {
-                    Button(action: onBack) {
-                        HStack(spacing: 3) {
-                            Image(systemName: "chevron.left").font(.system(size: 15, weight: .semibold))
-                            Text(L10n.t("短信")).font(.system(size: 14))
-                        }
-                        .foregroundStyle(Color.accentColor)
+                        .textSelection(.enabled)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 12.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .textSelection(.enabled)
                     }
-                    .buttonStyle(.plain)
-                    Spacer()
+                }
+                Spacer(minLength: 8)
+                if telegramOn {
+                    Text(L10n.t("Telegram 双向转发中"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.green)
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.green.opacity(0.13), in: Capsule())
+                        .help(L10n.t("新短信会推送到 Telegram，在 Telegram 里直接回复就能从这张卡回短信"))
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(.bar)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
 
             Divider()
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 3) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            if index == 0 || item.date.timeIntervalSince(items[index - 1].date) > 15 * 60 {
-                                Text(smsThreadTime(item.date))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.top, index == 0 ? 4 : 14)
-                                    .padding(.bottom, 4)
+                    VStack(spacing: 3) {
+                        if let codeItem {
+                            CodeCard(code: codeItem.code)
+                                .padding(.bottom, 10)
+                        }
+                        LazyVStack(spacing: 3) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                if index == 0 || item.date.timeIntervalSince(items[index - 1].date) > 15 * 60 {
+                                    Text(smsThreadTime(item.date))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.top, index == 0 ? 4 : 14)
+                                        .padding(.bottom, 4)
+                                }
+                                MessageBubble(item: item, showCode: item.id != codeItem?.id)
+                                    .id(item.id)
                             }
-                            MessageBubble(item: item)
-                                .id(item.id)
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
                 }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: items.count) { _ in
@@ -2026,33 +2127,50 @@ private struct ThreadView: View {
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(L10n.t("短信"), text: $draft, axis: .vertical)
+            Divider()
+
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField(placeholder, text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(
-                        Capsule(style: .continuous)
-                            .strokeBorder(Color.secondary.opacity(0.35), lineWidth: 1)
-                    )
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .lineLimit(1...5)
                     .onSubmit { send() }
                 Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(
-                            draft.trimmingCharacters(in: .whitespaces).isEmpty || sending
-                                ? Color.secondary.opacity(0.5) : Color.smsGreen
-                        )
+                    Group {
+                        if sending {
+                            ProgressView().controlSize(.small).tint(.white)
+                        } else {
+                            Text(L10n.t("发送"))
+                        }
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(minWidth: 44)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(canSend || sending ? Color.accentColor : Color.secondary.opacity(0.35))
+                    )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || sending)
+                .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: .command)
+                .help(L10n.t("发送（⌘↩）"))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(.bar)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
+    }
+
+    private var placeholder: String {
+        if let module {
+            return L10n.f("直接输入文字，通过 %@ 回复 %@…", module, name)
+        }
+        return L10n.f("直接输入文字，回复 %@…", name)
     }
 
     private func send() {
@@ -2066,6 +2184,41 @@ private struct ThreadView: View {
             }
             sending = false
         }
+    }
+}
+
+/// The newest code of a conversation, big, with a copy button.
+private struct CodeCard: View {
+    let code: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.t("自动识别验证码"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                Text(code)
+                    .font(.system(size: 32, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color.accentColor)
+                    .kerning(3)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 8)
+            Button {
+                copySMSCode(code)
+            } label: {
+                Text(L10n.t("一键复制"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
@@ -2125,6 +2278,7 @@ private struct MessageBubbleShape: Shape {
 
 private struct MessageBubble: View {
     let item: ThreadItem
+    var showCode = true
 
     private var code: String? {
         if case let .received(message) = item, let code = message.code, !code.isEmpty { return code }
@@ -2146,7 +2300,7 @@ private struct MessageBubble: View {
                     )
                     .foregroundStyle(item.isSent ? Color.white : Color.primary)
                     .help(smsThreadTime(item.date))
-                if let code {
+                if showCode, let code {
                     CodeChip(code: code)
                 }
             }
