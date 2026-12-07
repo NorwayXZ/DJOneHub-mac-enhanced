@@ -412,11 +412,13 @@ struct AICallWorkspaceView: View {
                     .controlSize(.small)
                     .help("点开后直接把你的原声传给客户（例如直接说 Yes/OK 或报英文拼写），再点一次恢复同传")
 
-                    // Doubao-style smart long-sentence button: BOTH press-and-hold AND tap-to-toggle!
-                    LongSentenceHoldButton(
-                        isHolding: ai.holdingLongSentence,
-                        onSetHold: { ai.setLongSentenceHold($0) }
-                    )
+                    // Doubao-style smart long-sentence button: ONLY shown when active engine supports it.
+                    if ai.supportsLongSentenceHold {
+                        LongSentenceHoldButton(
+                            isHolding: ai.holdingLongSentence,
+                            onSetHold: { ai.setLongSentenceHold($0) }
+                        )
+                    }
 
                     // Customer turn-end voice digest mode toggle
                     Button {
@@ -485,10 +487,14 @@ struct AICallWorkspaceView: View {
         Toast.shared.show("实时谈话概要已复制", .success)
     }
 
+    private static let previousCallDateFmt: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "M月d日 HH:mm"
+        return df
+    }()
+
     @ViewBuilder
     private func previousCallCard(_ record: AICallRecord) -> some View {
-        let df = DateFormatter()
-        let _ = (df.dateFormat = "M月d日 HH:mm")
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) { showPreviousDetails.toggle() }
@@ -497,7 +503,7 @@ struct AICallWorkspaceView: View {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("上次通话回顾 · \(df.string(from: record.date))")
+                    Text("上次通话回顾 · \(Self.previousCallDateFmt.string(from: record.date))")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                     Spacer()
@@ -644,6 +650,10 @@ struct AICallSettingsCard: View {
             if aiSettings.isUsingDeepgram || aiSettings.hasDeepgramKey { showDeepgram = true }
             if aiSettings.usesGemini || aiSettings.hasGeminiKey { showGemini = true }
             if aiSettings.effectiveCascadeTTS != "openai" || !aiSettings.cascadeMTBaseURL.isEmpty { showExtras = true }
+        }
+        .onDisappear {
+            voiceRecorder.cancelRecording()
+            voiceRecorder.stopPreview()
         }
     }
 

@@ -12,6 +12,7 @@ final class TranslateStreamSession: NSObject, VoiceAISession, @unchecked Sendabl
     var tag = ""
     var onHeardDelta: ((String) -> Void)?
     var onSaidDelta: ((String) -> Void)?
+    var onTurnSkipped: (() -> Void)?
     var onError: ((String) -> Void)?
     /// Fires when `session.updated` confirms target language and noise reduction.
     var onReady: (() -> Void)?
@@ -31,6 +32,7 @@ final class TranslateStreamSession: NSObject, VoiceAISession, @unchecked Sendabl
     // pause closes the current caption bubble cleanly.
     private var heardText = ""
     private var saidText = ""
+    private var inputSpeaking = false
     private var heardGen = 0
     private var saidGen = 0
     private var connectedAt = Date()
@@ -218,8 +220,11 @@ final class TranslateStreamSession: NSObject, VoiceAISession, @unchecked Sendabl
     private func flushDraftsNow() {
         heardGen += 1
         saidGen += 1
+        let wasSpeaking = inputSpeaking
+        inputSpeaking = false
         let h = heardText.trimmingCharacters(in: .whitespacesAndNewlines)
         heardText = ""
+        if wasSpeaking { onSpeechStopped?() }
         if !h.isEmpty { onHeard?(h) }
         let s = saidText.trimmingCharacters(in: .whitespacesAndNewlines)
         saidText = ""
@@ -230,30 +235,40 @@ final class TranslateStreamSession: NSObject, VoiceAISession, @unchecked Sendabl
         guard let data = try? JSONSerialization.data(withJSONObject: event),
               let text = String(data: data, encoding: .utf8) else { return }
         task?.send(.string(text)) { [weak self] error in
-            if let error, let self, !self.closed {
+            guard let error, let self else { return }
+            self.queue.async {
+                guard !self.closed else { return }
                 self.onError?("同传连接断开：\(error.localizedDescription)")
             }
         }
     }
 
     private func receive() {
-        task?.receive { [weak self] result in
-            guard let self, !self.closed else { return }
-            switch result {
-            case .failure(let error):
-                self.closed = true
-                let reason = self.task?.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                AICallLog.write("\(self.tag) translate: closed \(error.localizedDescription) \(reason)")
-                self.onError?("同传连接失败：\(reason.isEmpty ? error.localizedDescription : reason)")
-            case .success(let message):
-                switch message {
-                case .string(let text): self.queue.async { self.handle(text) }
-                case .data(let data):
-                    let text = String(decoding: data, as: UTF8.self)
-                    self.queue.async { self.handle(text) }
-                @unknown default: break
+        let currentTask = task
+        currentTask?.receive { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.closed else { return }
+                switch result {
+                case .failure(let error):
+                    let reason = currentTask?.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    self.closed = true
+                    self.ready = false
+                    self.flushDraftsNow()
+                    self.task?.cancel(with: .normalClosure, reason: nil)
+                    self.task = nil
+                    AICallLog.write("\(self.tag) translate: closed \(error.localizedDescription) \(reason)")
+                    self.onError?("同传连接失败：\(reason.isEmpty ? error.localizedDescription : reason)")
+                case .success(let message):
+                    switch message {
+                    case .string(let text): self.handle(text)
+                    case .data(let data):
+                        let text = String(decoding: data, as: UTF8.self)
+                        self.handle(text)
+                    @unknown default: break
+                    }
+                    self.receive()
                 }
-                self.receive()
             }
         }
     }
@@ -303,15 +318,21 @@ final class TranslateStreamSession: NSObject, VoiceAISession, @unchecked Sendabl
             }
         case "session.input_transcript.delta":
             guard let d = event["delta"] as? String, !d.isEmpty else { return }
-            if heardText.isEmpty { onSpeechStarted?() }
+            if !inputSpeaking {
+                inputSpeaking = true
+                onSpeechStarted?()
+            }
             heardText += d
             onHeardDelta?(d)
             heardGen += 1
             let gen = heardGen
             queue.asyncAfter(deadline: .now() + Self.captionPause) { [weak self] in
-                guard let self, self.heardGen == gen else { return }
+                guard let self, !self.closed, self.heardGen == gen else { return }
+                let wasSpeaking = self.inputSpeaking
+                self.inputSpeaking = false
                 let t = self.heardText.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.heardText = ""
+                if wasSpeaking { self.onSpeechStopped?() }
                 if !t.isEmpty { self.onHeard?(t) }
             }
         case "session.output_transcript.delta":
@@ -321,7 +342,7 @@ final class TranslateStreamSession: NSObject, VoiceAISession, @unchecked Sendabl
             saidGen += 1
             let gen = saidGen
             queue.asyncAfter(deadline: .now() + Self.captionPause) { [weak self] in
-                guard let self, self.saidGen == gen else { return }
+                guard let self, !self.closed, self.saidGen == gen else { return }
                 let t = self.saidText.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.saidText = ""
                 if !t.isEmpty { self.onSaid?(t) }

@@ -239,11 +239,49 @@ enum AICallHistory {
         return d
     }()
 
+    private static let cacheLock = NSLock()
+    private static var cachedRecords: [AICallRecord]?
+
+    private static let exportDateFmt: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df
+    }()
+
+    private static let exportTimeFmt: DateFormatter = {
+        let tf = DateFormatter()
+        tf.dateFormat = "HH:mm:ss"
+        return tf
+    }()
+
+    private static let keyFactsRegex: NSRegularExpression? = {
+        let pattern = #"(?:[$€£¥￥]\s?\d[\d,]*(?:\.\d+)?(?:\s?[kKmMbB万亿])?|\b\d[\d,]*(?:\.\d+)?\s?(?:%|USD|EUR|GBP|RMB|CNY|元|块|美金|美元|欧元|英镑|万|亿|个|件|台|套|箱|吨|kg|KG|天|周|个月|小时|分钟|点|号|日|月|年)|\b\d{1,2}:\d{2}\b|\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{4,}\b)"#
+        return try? NSRegularExpression(pattern: pattern)
+    }()
+
+    private static func readAllFromDisk() -> [AICallRecord] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.pathExtension == "json" }
+            .compactMap { try? decoder.decode(AICallRecord.self, from: Data(contentsOf: $0)) }
+            .sorted { $0.date > $1.date }
+    }
+
     static func save(_ record: AICallRecord) {
         guard let data = try? encoder.encode(record) else { return }
-        let path = file(record.id)
+        var path = file(record.id)
         try? data.write(to: path, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? path.setResourceValues(values)
+        cacheLock.lock()
+        if var list = cachedRecords {
+            list.removeAll { $0.id == record.id }
+            list.append(record)
+            list.sort { $0.date > $1.date }
+            cachedRecords = list
+        }
+        cacheLock.unlock()
         NotificationCenter.default.post(name: changed, object: nil)
     }
 
@@ -256,23 +294,72 @@ enum AICallHistory {
 
     static func delete(_ id: String) {
         try? FileManager.default.removeItem(at: file(id))
+        cacheLock.lock()
+        cachedRecords?.removeAll { $0.id == id }
+        cacheLock.unlock()
         NotificationCenter.default.post(name: changed, object: nil)
     }
 
+    /// Returns cached call history immediately when warm; populates from disk on first call.
     static func load() -> [AICallRecord] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { $0.pathExtension == "json" }
-            .compactMap { try? decoder.decode(AICallRecord.self, from: Data(contentsOf: $0)) }
-            .sorted { $0.date > $1.date }
+        cacheLock.lock()
+        if let cached = cachedRecords {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        let loaded = readAllFromDisk()
+        cacheLock.lock()
+        if cachedRecords == nil { cachedRecords = loaded }
+        let result = cachedRecords ?? loaded
+        cacheLock.unlock()
+        return result
+    }
+
+    private static func cachedSnapshot() -> [AICallRecord]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedRecords
+    }
+
+    private static func storeCache(_ records: [AICallRecord]) {
+        cacheLock.lock()
+        cachedRecords = records
+        cacheLock.unlock()
+    }
+
+    /// Loads call history off `@MainActor` using the in-memory cache when already warm.
+    static func loadAsync(forceReload: Bool = false) async -> [AICallRecord] {
+        if !forceReload, let cached = cachedSnapshot() {
+            return cached
+        }
+        return await Task.detached(priority: .utility) {
+            let loaded = readAllFromDisk()
+            storeCache(loaded)
+            return loaded
+        }.value
     }
 
     /// Finds past records for the same phone number (normalized exact or last-7-digit match).
     static func records(matchingNumber number: String?, excludingID: String? = nil) -> [AICallRecord] {
+        filterRecords(load(), matchingNumber: number, excludingID: excludingID)
+    }
+
+    static func latestRecord(matchingNumber number: String?, excludingID: String? = nil) -> AICallRecord? {
+        records(matchingNumber: number, excludingID: excludingID).first
+    }
+
+    static func latestRecordAsync(matchingNumber number: String?, excludingID: String? = nil) async -> AICallRecord? {
+        let all = await loadAsync()
+        return filterRecords(all, matchingNumber: number, excludingID: excludingID).first
+    }
+
+    private static func filterRecords(_ all: [AICallRecord], matchingNumber number: String?, excludingID: String?) -> [AICallRecord] {
         guard let number else { return [] }
         let target = ContactStore.normalized(number)
         guard !target.isEmpty else { return [] }
         let suffix = target.count >= 7 ? String(target.suffix(7)) : ""
-        return load().filter { record in
+        return all.filter { record in
             if let excludingID, record.id == excludingID { return false }
             guard let n = record.number else { return false }
             let norm = ContactStore.normalized(n)
@@ -281,16 +368,10 @@ enum AICallHistory {
         }
     }
 
-    static func latestRecord(matchingNumber number: String?, excludingID: String? = nil) -> AICallRecord? {
-        records(matchingNumber: number, excludingID: excludingID).first
-    }
-
     /// Exports one call record into clean, shareable Markdown.
     static func exportMarkdown(for record: AICallRecord, contactName: String) -> String {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm"
-        let tf = DateFormatter()
-        tf.dateFormat = "HH:mm:ss"
+        let df = exportDateFmt
+        let tf = exportTimeFmt
 
         var out: [String] = []
         out.append("# 通话纪要：\(contactName)")
@@ -345,9 +426,7 @@ enum AICallHistory {
     /// so critical business figures stand out at a glance.
     static func highlightKeyFacts(_ text: String, highlightColor: Color = .orange) -> AttributedString {
         var result = AttributedString(text)
-        guard !text.isEmpty else { return result }
-        let pattern = #"(?:[$€£¥￥]\s?\d[\d,]*(?:\.\d+)?(?:\s?[kKmMbB万亿])?|\b\d[\d,]*(?:\.\d+)?\s?(?:%|USD|EUR|GBP|RMB|CNY|元|块|美金|美元|欧元|英镑|万|亿|个|件|台|套|箱|吨|kg|KG|天|周|个月|小时|分钟|点|号|日|月|年)|\b\d{1,2}:\d{2}\b|\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{4,}\b)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return result }
+        guard !text.isEmpty, let regex = keyFactsRegex else { return result }
         let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
         for match in matches {
             guard let range = Range(match.range, in: text),
@@ -872,18 +951,24 @@ struct AICallHistoryView: View {
             }
         }
         .onAppear {
-            reload()
-            if let initialSelectedID, records.contains(where: { $0.id == initialSelectedID }) {
-                selectedID = initialSelectedID
-            }
+            reload(preferInitialSelection: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: AICallHistory.changed)) { _ in reload() }
     }
 
-    private func reload() {
-        records = AICallHistory.load()
-        if selectedID == nil || !records.contains(where: { $0.id == selectedID }) {
-            selectedID = records.first?.id
+    private func reload(preferInitialSelection: Bool = false) {
+        Task {
+            let loaded = await AICallHistory.loadAsync()
+            await MainActor.run {
+                records = loaded
+                if preferInitialSelection,
+                   let initialSelectedID,
+                   loaded.contains(where: { $0.id == initialSelectedID }) {
+                    selectedID = initialSelectedID
+                } else if selectedID == nil || !loaded.contains(where: { $0.id == selectedID }) {
+                    selectedID = loaded.first?.id
+                }
+            }
         }
     }
 

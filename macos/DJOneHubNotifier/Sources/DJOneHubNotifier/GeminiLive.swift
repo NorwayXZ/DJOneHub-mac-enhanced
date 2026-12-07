@@ -14,6 +14,9 @@ protocol VoiceAISession: AnyObject {
     /// Word-by-word pieces while someone is still talking (for live captions).
     var onHeardDelta: ((String) -> Void)? { get set }
     var onSaidDelta: ((String) -> Void)? { get set }
+    /// Fired when a turn emitted via `onHeard` will NOT produce a matching `onSaid`
+    /// (e.g. MT error or empty translation), so FIFO caption queues stay synchronized.
+    var onTurnSkipped: (() -> Void)? { get set }
     var onError: ((String) -> Void)? { get set }
     func appendAudio8k(_ pcm: Data)
     func appendAudio24k(_ pcm: Data)
@@ -50,7 +53,17 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
     var tag = ""
     var onHeardDelta: ((String) -> Void)?
     var onSaidDelta: ((String) -> Void)?
+    var onTurnSkipped: (() -> Void)?
     var onError: ((String) -> Void)?
+
+    private struct ConnectParams {
+        let key: String
+        let model: String
+        let voice: String
+        let instructions: String
+        let interrupt: Bool
+        let eagerness: String
+    }
 
     private var task: URLSessionWebSocketTask?
     private let queue = DispatchQueue(label: "djonehub.ai.gemini")
@@ -58,56 +71,85 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
     private var pending24k = Data()
     private var closed = false
     private var ready = false
+    private var connectionGen: UInt64 = 0
+    private var connectParams: ConnectParams?
     private var queuedTurn: [String: Any]?
     private var queuedNotes: [[String: Any]] = []
     private var heardText = ""
     private var saidText = ""
     private var heardThisTurn = false
     private var leftover = Data()
+    private var saidFlushGen: UInt64 = 0
+    private var goAwayReconnecting = false
 
     func connect(key: String, model: String, voice: String, instructions: String,
                  interrupt: Bool, eagerness: String) {
-        var comps = URLComponents(string:
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
-        comps.queryItems = [URLQueryItem(name: "key", value: key)]
-        guard let url = comps.url else { onError?("Gemini 地址无效"); return }
-        let task = URLSession.shared.webSocketTask(with: url)
+        let params = ConnectParams(
+            key: key.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: model,
+            voice: voice,
+            instructions: instructions,
+            interrupt: interrupt,
+            eagerness: eagerness
+        )
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            self.connectParams = params
+            self.openSocketOnQueue(params)
+        }
+    }
+
+    private func openSocketOnQueue(_ params: ConnectParams) {
+        guard let url = URL(string:
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent") else {
+            onError?("Gemini 地址无效")
+            return
+        }
+        connectionGen &+= 1
+        let gen = connectionGen
+        ready = false
+        leftover.removeAll(keepingCapacity: true)
+
+        // Pass API key via HTTP header, never in `?key=` URL query string.
+        var request = URLRequest(url: url)
+        request.setValue(params.key, forHTTPHeaderField: "x-goog-api-key")
+        let task = URLSession.shared.webSocketTask(with: request)
         self.task = task
         task.resume()
         let silence: Int
-        switch eagerness {
+        switch params.eagerness {
         case "low": silence = 900
         case "medium": silence = 600
         default: silence = 350
         }
         let setup: [String: Any] = [
             "setup": [
-                "model": model.hasPrefix("models/") ? model : "models/\(model)",
+                "model": params.model.hasPrefix("models/") ? params.model : "models/\(params.model)",
                 "generationConfig": [
                     "responseModalities": ["AUDIO"],
-                    "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]],
+                    "speechConfig": ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": params.voice]]],
                 ] as [String: Any],
-                "systemInstruction": ["parts": [["text": instructions]]],
+                "systemInstruction": ["parts": [["text": params.instructions]]],
                 "inputAudioTranscription": [String: Any](),
                 "outputAudioTranscription": [String: Any](),
                 "realtimeInputConfig": [
                     "automaticActivityDetection": [
                         "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
-                        "endOfSpeechSensitivity": eagerness == "low" ? "END_SENSITIVITY_LOW" : "END_SENSITIVITY_HIGH",
+                        "endOfSpeechSensitivity": params.eagerness == "low" ? "END_SENSITIVITY_LOW" : "END_SENSITIVITY_HIGH",
                         "prefixPaddingMs": 80,
                         "silenceDurationMs": silence,
                     ] as [String: Any],
-                    "activityHandling": interrupt ? "START_OF_ACTIVITY_INTERRUPTS" : "NO_INTERRUPTION",
+                    "activityHandling": params.interrupt ? "START_OF_ACTIVITY_INTERRUPTS" : "NO_INTERRUPTION",
                 ] as [String: Any],
             ] as [String: Any],
         ]
-        AICallLog.write("gemini: connecting \(model)")
-        send(setup)
-        receive()
+        AICallLog.write("\(tag) gemini: connecting \(params.model)")
+        send(setup, gen: gen)
+        receive(gen: gen)
         // Don't wait forever for setupComplete.
         queue.asyncAfter(deadline: .now() + 6) { [weak self] in
-            guard let self, !self.closed, !self.ready else { return }
-            AICallLog.write("gemini: no setupComplete after 6s, going ahead")
+            guard let self, !self.closed, self.connectionGen == gen, !self.ready else { return }
+            AICallLog.write("\(self.tag) gemini: no setupComplete after 6s, going ahead")
             self.becomeReady()
         }
     }
@@ -117,12 +159,15 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
             guard let self, !self.closed, self.ready else { return }
             self.pending.append(pcm)
             guard self.pending.count >= 960 else { return }
-            let chunk = Self.up2(self.pending)
-            self.pending.removeAll(keepingCapacity: true)
+            let usable = self.pending.count & ~1
+            guard usable > 0 else { return }
+            let slice = Data(self.pending.prefix(usable))
+            self.pending.removeFirst(usable)
+            let chunk = Self.up2(slice)
             self.send(["realtimeInput": ["audio": [
                 "data": chunk.base64EncodedString(),
                 "mimeType": "audio/pcm;rate=16000",
-            ]]])
+            ]]], gen: self.connectionGen)
         }
     }
 
@@ -132,12 +177,17 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
             guard let self, !self.closed, self.ready else { return }
             self.pending24k.append(pcm)
             guard self.pending24k.count >= 2_880 else { return }
-            let chunk = Self.down24to16(self.pending24k)
-            self.pending24k.removeAll(keepingCapacity: true)
+            // Slice exact multiple of 6 bytes (3 samples @ 24 kHz -> 2 samples @ 16 kHz)
+            // keeping remainder in pending24k so no samples are dropped.
+            let usable = (self.pending24k.count / 6) * 6
+            guard usable >= 6 else { return }
+            let slice = Data(self.pending24k.prefix(usable))
+            self.pending24k.removeFirst(usable)
+            let chunk = Self.down24to16(slice)
             self.send(["realtimeInput": ["audio": [
                 "data": chunk.base64EncodedString(),
                 "mimeType": "audio/pcm;rate=16000",
-            ]]])
+            ]]], gen: self.connectionGen)
         }
     }
 
@@ -149,7 +199,7 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
         ] as [String: Any]]
         queue.async { [weak self] in
             guard let self, !self.closed else { return }
-            if self.ready { self.send(turn) } else { self.queuedTurn = turn }
+            if self.ready { self.send(turn, gen: self.connectionGen) } else { self.queuedTurn = turn }
         }
     }
 
@@ -162,7 +212,13 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
         ] as [String: Any]]
         queue.async { [weak self] in
             guard let self, !self.closed else { return }
-            if self.ready { self.send(note) } else { self.queuedNotes.append(note) }
+            if let p = self.connectParams {
+                self.connectParams = ConnectParams(
+                    key: p.key, model: p.model, voice: p.voice,
+                    instructions: text, interrupt: p.interrupt, eagerness: p.eagerness
+                )
+            }
+            if self.ready { self.send(note, gen: self.connectionGen) } else { self.queuedNotes.append(note) }
         }
     }
 
@@ -170,6 +226,11 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.closed = true
+            self.ready = false
+            self.connectionGen &+= 1
+            self.saidFlushGen &+= 1
+            self.flushHeard()
+            self.flushSaid()
             self.task?.cancel(with: .normalClosure, reason: nil)
             self.task = nil
         }
@@ -180,50 +241,75 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
     private func becomeReady() {
         guard !ready else { return }
         ready = true
-        queuedNotes.forEach(send)
+        goAwayReconnecting = false
+        let gen = connectionGen
+        queuedNotes.forEach { send($0, gen: gen) }
         queuedNotes = []
-        if let t = queuedTurn { queuedTurn = nil; send(t) }
+        if let t = queuedTurn { queuedTurn = nil; send(t, gen: gen) }
     }
 
-    private func send(_ event: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: event),
+    private func send(_ event: [String: Any], gen: UInt64) {
+        guard !closed, connectionGen == gen,
+              let data = try? JSONSerialization.data(withJSONObject: event),
               let text = String(data: data, encoding: .utf8) else { return }
         task?.send(.string(text)) { [weak self] error in
-            if let error, let self, !self.closed {
+            guard let error, let self else { return }
+            self.queue.async {
+                guard !self.closed, self.connectionGen == gen else { return }
                 self.onError?("Gemini 连接断开：\(error.localizedDescription)")
             }
         }
     }
 
-    private func receive() {
-        task?.receive { [weak self] result in
-            guard let self, !self.closed else { return }
-            switch result {
-            case .failure(let error):
-                self.closed = true
-                let reason = self.task?.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                AICallLog.write("gemini: closed \(error.localizedDescription) \(reason)")
-                self.onError?("Gemini 连接失败：\(reason.isEmpty ? error.localizedDescription : reason)")
-            case .success(let message):
-                switch message {
-                case .string(let text): self.handle(Data(text.utf8))
-                case .data(let data): self.handle(data)
-                @unknown default: break
+    private func receive(gen: UInt64) {
+        let currentTask = task
+        currentTask?.receive { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.closed, self.connectionGen == gen else { return }
+                switch result {
+                case .failure(let error):
+                    let reason = currentTask?.closeReason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    self.closed = true
+                    self.ready = false
+                    self.flushHeard()
+                    self.flushSaid()
+                    self.task?.cancel(with: .normalClosure, reason: nil)
+                    self.task = nil
+                    AICallLog.write("\(self.tag) gemini: closed \(error.localizedDescription) \(reason)")
+                    self.onError?("Gemini 连接失败：\(reason.isEmpty ? error.localizedDescription : reason)")
+                case .success(let message):
+                    switch message {
+                    case .string(let text): self.handle(Data(text.utf8))
+                    case .data(let data): self.handle(data)
+                    @unknown default: break
+                    }
+                    self.receive(gen: gen)
                 }
-                self.receive()
             }
         }
     }
 
+    /// Runs strictly on `queue`.
     private func handle(_ data: Data) {
         guard let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         if event["setupComplete"] != nil {
-            AICallLog.write("gemini: setupComplete")
-            queue.async { [weak self] in self?.becomeReady() }
+            AICallLog.write("\(tag) gemini: setupComplete")
+            becomeReady()
             return
         }
         if let goAway = event["goAway"] {
-            AICallLog.write("gemini: goAway \(goAway)")
+            AICallLog.write("\(tag) gemini: goAway \(goAway) — reconnecting seamlessly")
+            if !goAwayReconnecting, let params = connectParams {
+                goAwayReconnecting = true
+                flushHeard()
+                flushSaid()
+                let oldTask = task
+                task = nil
+                openSocketOnQueue(params)
+                oldTask?.cancel(with: .normalClosure, reason: nil)
+            }
+            return
         }
         guard let content = event["serverContent"] as? [String: Any] else { return }
 
@@ -236,12 +322,14 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
             onHeardDelta?(input)
         }
         if content["interrupted"] as? Bool == true {
-            AICallLog.write("gemini: interrupted")
+            AICallLog.write("\(tag) gemini: interrupted")
+            saidFlushGen &+= 1
             onSpeechStarted?()
             flushSaid()
         }
         if let turn = content["modelTurn"] as? [String: Any],
            let parts = turn["parts"] as? [[String: Any]] {
+            saidFlushGen &+= 1
             flushHeard()
             for part in parts {
                 guard let inline = part["inlineData"] as? [String: Any],
@@ -256,16 +344,31 @@ final class GeminiLiveSession: NSObject, VoiceAISession, @unchecked Sendable {
             saidText += output
             if !output.isEmpty { onSaidDelta?(output) }
         }
-        if content["generationComplete"] as? Bool == true || content["turnComplete"] as? Bool == true {
+        let isTurnComplete = content["turnComplete"] as? Bool == true
+        let isGenComplete = content["generationComplete"] as? Bool == true
+        if isTurnComplete {
+            saidFlushGen &+= 1
             flushHeard()
             flushSaid()
+        } else if isGenComplete {
+            // Avoid double-flushing when Gemini sends generationComplete right before
+            // turnComplete; only flush after a brief grace window if turnComplete doesn't follow.
+            flushHeard()
+            saidFlushGen &+= 1
+            let gen = saidFlushGen
+            queue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self, !self.closed, self.saidFlushGen == gen else { return }
+                self.flushSaid()
+            }
         }
     }
 
     private func flushHeard() {
+        let wasSpeaking = heardThisTurn
         let text = heardText.trimmingCharacters(in: .whitespacesAndNewlines)
         heardText = ""
         heardThisTurn = false
+        if wasSpeaking { onSpeechStopped?() }
         if !text.isEmpty { onHeard?(text) }
     }
 

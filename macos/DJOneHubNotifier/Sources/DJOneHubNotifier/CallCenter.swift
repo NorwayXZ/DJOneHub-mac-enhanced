@@ -22,6 +22,9 @@ final class CallCenter: ObservableObject {
     private let maVoAudio = VoiceAudioService()
     private var maVoAudioStarting = false
     private var maVoAudioCallID: String?
+    private var maVoAudioRetryAfter: Date?
+    private var endingCallID: String?
+    private var endingCallAt: Date?
     private var maVoHostRegistered = false
     /// The call AI (interpreter / talks for you).
     let ai = AICallAssistant()
@@ -34,6 +37,24 @@ final class CallCenter: ObservableObject {
 
     init(api: DJOneHubAPI) {
         self.api = api
+        self.maVoAudio.onError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                self?.handleMaVoAudioError(message)
+            }
+        }
+    }
+
+    private func handleMaVoAudioError(_ message: String) {
+        AICallLog.write("audio: runtime error surfaced to CallCenter: \(message)")
+        maVoAudioStarting = false
+        maVoAudioCallID = nil
+        maVoAudioRetryAfter = Date().addingTimeInterval(2.0)
+        if isRecording {
+            maVoAudio.stopRecording { [weak self] _ in self?.isRecording = false }
+        }
+        guard let active = activeCall, endingCallID != active.id else { return }
+        lastActionError = "通话音频中断：\(message)"
+        ai.handleAudioError(message)
     }
 
     func start() {
@@ -84,21 +105,27 @@ final class CallCenter: ObservableObject {
             history = status.history ?? []
 
             if status.active == nil, previousID != nil {
+                let wasRecording = isRecording
                 ai.callEnded()
                 aiScreenPending = false
                 autoScreenTask?.cancel()
-                if isRecording { maVoAudio.stopRecording { _ in } }
+                if wasRecording { maVoAudio.stopRecording { _ in } }
                 isRecording = false
                 maVoAudio.stop()
                 maVoAudioCallID = nil
                 maVoAudioStarting = false
+                maVoAudioRetryAfter = nil
+                endingCallID = nil
+                endingCallAt = nil
                 if lastActionError?.contains("音频") == true {
                     lastActionError = nil
                 }
-            }
-            if status.active == nil, previousID != nil, isRecording {
-                _ = try? await api.setCallRecording(false)
-                isRecording = false
+                if wasRecording {
+                    _ = try? await api.setCallRecording(false)
+                }
+            } else if status.active == nil {
+                endingCallID = nil
+                endingCallAt = nil
             }
 
             if let active = status.active,
@@ -114,9 +141,24 @@ final class CallCenter: ObservableObject {
             if status.active?.id != previousID, status.active == nil || previousID == nil {
                 isMuted = false
             }
+            if let active = status.active,
+               active.id != endingCallID,
+               ["dialing", "alerting", "incoming", "waiting"].contains(active.state) {
+                // Pre-start AVAudioEngine while dialing/ringing to eliminate
+                // ~1.45 s of VoiceProcessingIO cold startup after pickup.
+                maVoAudio.prewarmEngine()
+            }
             if let active = status.active, active.state == "active" {
-                if activeSeenAt == nil { activeSeenAt = Date() }
-                startMaVoAudioIfNeeded(for: active)
+                let stillEnding = (endingCallID == active.id) &&
+                    (endingCallAt.map { Date().timeIntervalSince($0) < 8 } ?? false)
+                if !stillEnding {
+                    if endingCallID == active.id {
+                        endingCallID = nil
+                        endingCallAt = nil
+                    }
+                    if activeSeenAt == nil { activeSeenAt = Date() }
+                    startMaVoAudioIfNeeded(for: active)
+                }
             } else {
                 activeSeenAt = nil
             }
@@ -168,6 +210,9 @@ final class CallCenter: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.isDialing = false
+                    self.ai.pendingTranslate = false
+                    self.ai.pendingGoal = nil
+                    self.ai.pendingLanguage = nil
                     self.lastActionError = "拨号失败：\(error.localizedDescription)"
                 }
             }
@@ -188,27 +233,45 @@ final class CallCenter: ObservableObject {
     }
 
     func reject() {
+        if let id = activeCall?.id {
+            endingCallID = id
+            endingCallAt = Date()
+        }
+        maVoAudio.stop()
         Task {
             do {
                 _ = try await api.rejectCall()
                 lastActionError = nil
             } catch {
+                endingCallID = nil
+                endingCallAt = nil
                 lastActionError = "拒接失败：\(error.localizedDescription)"
             }
         }
     }
 
     func hangup() {
+        let hangingID = activeCall?.id
+        if let hangingID {
+            endingCallID = hangingID
+            endingCallAt = Date()
+        }
         ai.callEnded()
         isMuted = false
         if isRecording { maVoAudio.stopRecording { _ in } }
         isRecording = false
         maVoAudio.stop()
+        maVoAudioCallID = nil
+        maVoAudioStarting = false
         Task {
             do {
                 try await api.hangupCall()
                 lastActionError = nil
             } catch {
+                if self.endingCallID == hangingID {
+                    self.endingCallID = nil
+                    self.endingCallAt = nil
+                }
                 lastActionError = "挂断失败：\(error.localizedDescription)"
             }
         }
@@ -244,6 +307,8 @@ final class CallCenter: ObservableObject {
 
     private func startMaVoAudioIfNeeded(for call: CallRecord) {
         guard !maVoAudio.isRunning, !maVoAudioStarting, maVoAudioCallID != call.id else { return }
+        guard endingCallID != call.id else { return }
+        if let retryAfter = maVoAudioRetryAfter, Date() < retryAfter { return }
         AICallLog.write("timing: call active seen, starting audio")
         maVoAudioStarting = true
         maVoAudioCallID = call.id
@@ -258,17 +323,27 @@ final class CallCenter: ObservableObject {
                 self.lastActionError = "需要麦克风权限才能进行双向通话。"
                 return
             }
+            guard self.activeCall?.id == call.id, self.endingCallID != call.id else {
+                self.maVoAudioStarting = false
+                self.maVoAudioCallID = nil
+                return
+            }
+            // Start AVAudioEngine prewarm in parallel with waiting for the modem
+            // UAC route so they overlap instead of running sequentially.
+            self.maVoAudio.prewarmEngine()
             Task {
                 do {
                     AICallLog.write("timing: mic ok, waiting for route")
                     guard let config = try await self.waitForMaVoRoute(forCallID: call.id) else {
                         self.maVoAudioStarting = false
                         self.maVoAudioCallID = nil
+                        if !self.maVoAudio.isRunning { self.maVoAudio.stop() }
                         return
                     }
-                    guard self.activeCall?.id == call.id else {
+                    guard self.activeCall?.id == call.id, self.endingCallID != call.id else {
                         self.maVoAudioStarting = false
                         self.maVoAudioCallID = nil
+                        if !self.maVoAudio.isRunning { self.maVoAudio.stop() }
                         return
                     }
                     AICallLog.write("timing: route ready, opening UAC")
@@ -282,13 +357,20 @@ final class CallCenter: ObservableObject {
                         AICallLog.write("timing: UAC result \(result)")
                         switch result {
                         case .success:
+                            guard self.activeCall?.id == call.id, self.endingCallID != call.id else {
+                                self.maVoAudio.stop()
+                                self.maVoAudioCallID = nil
+                                return
+                            }
+                            self.maVoAudioRetryAfter = nil
                             self.maVoAudio.setMediaEnabled(true)
                             self.lastActionError = nil
                             self.startPendingAI(for: call)
                         case .failure(let message):
                             self.maVoAudioCallID = nil
+                            self.maVoAudioRetryAfter = Date().addingTimeInterval(1.5)
                             // Ignore cancellation if the call already hung up / ended.
-                            if self.activeCall?.id == call.id {
+                            if self.activeCall?.id == call.id, self.endingCallID != call.id {
                                 self.lastActionError = "MaVo 音频启动失败：\(message)"
                             }
                         }
@@ -296,7 +378,9 @@ final class CallCenter: ObservableObject {
                 } catch {
                     self.maVoAudioStarting = false
                     self.maVoAudioCallID = nil
-                    if self.activeCall?.id == call.id {
+                    self.maVoAudioRetryAfter = Date().addingTimeInterval(1.5)
+                    if !self.maVoAudio.isRunning { self.maVoAudio.stop() }
+                    if self.activeCall?.id == call.id, self.endingCallID != call.id {
                         self.lastActionError = "MaVo 音频准备失败：\(error.localizedDescription)"
                     }
                 }
@@ -305,15 +389,33 @@ final class CallCenter: ObservableObject {
     }
 
     /// Waits for the module's UAC route to become ready. Returns `nil` quietly if
-    /// the call ended while waiting; tolerates transient backend retry errors for
-    /// up to 18 s while the backend automatically re-attempts VoLTE route setup.
+    /// the call ended while waiting; tolerates transient backend HTTP/retry errors
+    /// within the 40 s deadline so a temporary 502 during USB re-enumeration
+    /// never triggers a 1 s restart storm.
     private func waitForMaVoRoute(forCallID callID: String) async throws -> MaVoAudioHostConfig? {
         let deadline = Date().addingTimeInterval(40)
         var firstErrorAt: Date?
         var lastRouteError = ""
         while Date() < deadline {
-            guard activeCall?.id == callID else { return nil }
-            let config = try await api.maVoAudioHostConfig()
+            guard !Task.isCancelled, activeCall?.id == callID, endingCallID != callID else { return nil }
+            let config: MaVoAudioHostConfig
+            do {
+                config = try await api.maVoAudioHostConfig()
+            } catch is CancellationError {
+                return nil
+            } catch {
+                lastRouteError = error.localizedDescription
+                if firstErrorAt == nil {
+                    firstErrorAt = Date()
+                    lastActionError = "模块音频正在自动重连，请稍候…"
+                }
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch {
+                    return nil
+                }
+                continue
+            }
             if config.routeReady {
                 lastActionError = nil
                 return config
@@ -326,10 +428,18 @@ final class CallCenter: ObservableObject {
                 } else if let t0 = firstErrorAt, Date().timeIntervalSince(t0) >= 18 {
                     throw APIError.http(409, "模块语音路由准备失败：\(lastRouteError)")
                 }
-                try await Task.sleep(for: .milliseconds(250))
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch {
+                    return nil
+                }
             } else {
                 firstErrorAt = nil
-                try await Task.sleep(for: .milliseconds(70))
+                do {
+                    try await Task.sleep(for: .milliseconds(70))
+                } catch {
+                    return nil
+                }
             }
         }
         if !lastRouteError.isEmpty {
