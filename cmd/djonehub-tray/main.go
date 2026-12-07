@@ -226,40 +226,91 @@ type hostConfig struct {
 	USBInstance string `json:"usb_instance"`
 }
 
-var apiClient = http.Client{Timeout: 8 * time.Second}
+var (
+	apiClient    = http.Client{Timeout: 8 * time.Second}
+	apiTokenMu   sync.RWMutex
+	apiTokenVal  string
+	apiTokenTime time.Time
+)
+
+func localAPIToken(forceReload bool) string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	path := filepath.Join(dir, "DJOneHub", "api-token")
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	apiTokenMu.RLock()
+	if !forceReload && apiTokenVal != "" && info.ModTime().Equal(apiTokenTime) {
+		tok := apiTokenVal
+		apiTokenMu.RUnlock()
+		return tok
+	}
+	apiTokenMu.RUnlock()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	tok := strings.TrimSpace(string(b))
+	if tok == "" {
+		return ""
+	}
+	apiTokenMu.Lock()
+	apiTokenVal = tok
+	apiTokenTime = info.ModTime()
+	apiTokenMu.Unlock()
+	return tok
+}
 
 func request(method, path string, body any, into any) error {
-	var reader io.Reader
+	var payload []byte
 	if body != nil {
-		b, _ := json.Marshal(body)
-		reader = bytes.NewReader(b)
+		payload, _ = json.Marshal(body)
 	}
-	req, err := http.NewRequest(method, "http://127.0.0.1:7575/"+path, reader)
-	if err != nil {
-		return err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := apiClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		var e struct {
-			Error string `json:"error"`
+	for attempt := 0; attempt < 2; attempt++ {
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(payload)
 		}
-		json.NewDecoder(resp.Body).Decode(&e)
-		if e.Error != "" {
-			return errors.New(e.Error)
+		req, err := http.NewRequest(method, "http://127.0.0.1:7575/"+path, reader)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if tok := localAPIToken(attempt > 0); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := apiClient.Do(req)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			continue
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			var e struct {
+				Error string `json:"error"`
+			}
+			json.NewDecoder(resp.Body).Decode(&e)
+			if e.Error != "" {
+				return errors.New(e.Error)
+			}
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if into == nil {
+			return nil
+		}
+		return json.NewDecoder(resp.Body).Decode(into)
 	}
-	if into == nil {
-		return nil
-	}
-	return json.NewDecoder(resp.Body).Decode(into)
+	return errors.New("HTTP 401")
 }
 
 func getJSON(path string, into any) error { return request("GET", path, nil, into) }

@@ -262,6 +262,9 @@ func serveFleetSupervisor(listen string) error {
 	if err = os.MkdirAll(stateDir, 0700); err != nil {
 		return err
 	}
+	if err = initLocalAPIToken(stateDir); err != nil {
+		log.Printf("WARN local API token init: %v", err)
+	}
 	unlock, err := lockFleetState(filepath.Join(stateDir, "module-bindings.lock"))
 	if err != nil {
 		return err
@@ -433,7 +436,11 @@ func (c *fleetController) handler(fallback http.Handler) http.Handler {
 	rotate := func(w http.ResponseWriter, r *http.Request) {
 		path := "/api/proxy/rotate"
 		if r.URL.RawQuery != "" {
-			path += "?" + r.URL.RawQuery // keeps ?wait=
+			q := r.URL.Query()
+			q.Del("token")
+			if encoded := q.Encode(); encoded != "" {
+				path += "?" + encoded // keeps ?wait=
+			}
 		}
 		c.forward(w, r, r.PathValue("id"), path)
 	}
@@ -442,7 +449,7 @@ func (c *fleetController) handler(fallback http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/proxy/links", func(w http.ResponseWriter, r *http.Request) {
 		links := []proxyLink{}
 		for _, m := range c.snapshot().Modules {
-			link := proxyLink{ID: m.ID, Name: m.Name, Connected: m.Connected, Socks: fmt.Sprintf("127.0.0.1:%d", m.Port), RotateURL: apiBase(r) + "/api/modules/" + m.ID + "/proxy/rotate"}
+			link := proxyLink{ID: m.ID, Name: m.Name, Connected: m.Connected, Socks: fmt.Sprintf("127.0.0.1:%d", m.Port), RotateURL: appendLocalRotateToken(apiBase(r) + "/api/modules/" + m.ID + "/proxy/rotate")}
 			if m.Proxy != nil {
 				link.PublicIP = m.Proxy.PublicIP
 			}

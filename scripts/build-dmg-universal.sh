@@ -127,6 +127,7 @@ done
 mkdir -p "${STAGE}"
 LAUNCHER="${STAGE}/DJOneHub.app"
 ditto --norsrc --noextattr --noqtn --noacl "${PARTS}/DJOneHubNotifier.app" "${LAUNCHER}"
+ditto --norsrc --noextattr --noqtn --noacl "${PARTS}/DJOneHubNotifier.app" "${LAUNCHER}/Contents/Resources/DJOneHubNotifier.app"
 ditto --norsrc --noextattr --noqtn --noacl "${PARTS}/djonehub" "${LAUNCHER}/Contents/Resources/djonehub"
 cp "${ROOT_DIR}/scripts/dmg/install.sh" "${LAUNCHER}/Contents/Resources/install.sh"
 chmod 755 "${LAUNCHER}/Contents/Resources/install.sh"

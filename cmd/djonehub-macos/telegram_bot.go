@@ -82,6 +82,7 @@ func (b localBot) modules() []botModule {
 
 func (b localBot) call(_, method, path string, body []byte) (int, []byte, error) {
 	r := httptest.NewRequest(method, "http://127.0.0.1:7575"+path, bytes.NewReader(body))
+	r = r.WithContext(withLANAuthorized(r.Context()))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	b.handler.ServeHTTP(w, r)

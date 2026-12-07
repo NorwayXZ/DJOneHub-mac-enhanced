@@ -49,12 +49,13 @@ func webAppHandler() http.Handler {
 	}
 	files := http.FileServer(http.FS(assets))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setLocalAuthCookie(w, r)
 		w.Header().Set("Cache-Control", "no-cache")
 		files.ServeHTTP(w, r)
 	})
 }
 
-const appVersion = "1.3.0-proxy-preview.108"
+const appVersion = "1.3.0-proxy-preview.109"
 
 type receivedSMS struct {
 	Sender    string    `json:"sender"`
@@ -570,6 +571,11 @@ func (a *app) installESIMManager(manager *esim.Manager, switchAllowed bool) bool
 func serve(instance *app, listen string) {
 	defer instance.proxy.stop()
 	defer func() { instance.moduleOperationMu.Lock(); instance.moduleOperationMu.Unlock() }()
+	if !instance.demo {
+		if err := initLocalAPIToken(""); err != nil {
+			log.Printf("WARN local API token init: %v", err)
+		}
+	}
 	server := &http.Server{
 		Addr:              listen,
 		Handler:           instance.routes(),
@@ -1524,7 +1530,11 @@ func (a *app) routes() http.Handler {
 		if err != nil {
 			panic(fmt.Sprintf("open embedded web console: %v", err))
 		}
-		mux.Handle("/", http.FileServer(http.FS(assets)))
+		files := http.FileServer(http.FS(assets))
+		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			setLocalAuthCookie(w, r)
+			files.ServeHTTP(w, r)
+		}))
 		return securityHeaders(mux)
 	}
 
@@ -1570,12 +1580,15 @@ func securityHeaders(next http.Handler) http.Handler {
 				http.Error(w, "invalid host", 403)
 				return
 			}
-			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host && origin != "https://"+r.Host {
 				http.Error(w, "invalid origin", 403)
 				return
 			}
 			if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 				http.Error(w, "cross-site request rejected", 403)
+				return
+			}
+			if !checkLocalAPIAuth(w, r) {
 				return
 			}
 			w.Header().Set("Cache-Control", "no-store")

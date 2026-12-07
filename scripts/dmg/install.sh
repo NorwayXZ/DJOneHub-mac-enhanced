@@ -52,15 +52,15 @@ else
   exit 1
 fi
 
-# 3. 复制通知助手（排除内置运行时和 install.sh，避免重复占用 ~30 MB，并原子替换）
+# 3. 复制通知助手（优先使用内置独立签名的轻量 DJOneHubNotifier.app，既保持代码签名完整又避免重复占用 ~30 MB）
 NOTIFIER_STAGE="${NOTIFIER_APP}.new.$$"
 NOTIFIER_OLD="${NOTIFIER_APP}.old.$$"
 rm -rf "$NOTIFIER_STAGE" "$NOTIFIER_OLD"
-mkdir -p "$NOTIFIER_STAGE"
-/usr/bin/rsync -a \
-  --exclude='Contents/Resources/djonehub' \
-  --exclude='Contents/Resources/install.sh' \
-  "$SRC_APP/" "$NOTIFIER_STAGE/"
+if [ -d "$SRC_APP/Contents/Resources/DJOneHubNotifier.app" ]; then
+  ditto --norsrc --noextattr --noqtn --noacl "$SRC_APP/Contents/Resources/DJOneHubNotifier.app" "$NOTIFIER_STAGE"
+else
+  ditto --norsrc --noextattr --noqtn --noacl "$SRC_APP" "$NOTIFIER_STAGE"
+fi
 /usr/bin/xattr -cr "$NOTIFIER_STAGE" >/dev/null 2>&1 || true
 if [ -e "$NOTIFIER_APP" ]; then
   mv "$NOTIFIER_APP" "$NOTIFIER_OLD"

@@ -302,12 +302,26 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
         return token.isEmpty ? nil : token
     }
 
+    private static let bridgeSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    private static func localBridgeURL() -> URL? {
+        var comps = URLComponents(url: DJOneHubAPI.sharedBaseURL.appendingPathComponent("api/ai/webrtc"), resolvingAgainstBaseURL: false)
+        let isHTTPS = comps?.scheme?.lowercased() == "https"
+        comps?.scheme = isHTTPS ? "wss" : "ws"
+        return comps?.url
+    }
+
     func connect(base: String, key: String, session: [String: Any]) {
         guard let opus = NativeOpusCodec() else {
             onError?("本机 Opus 编码器初始化失败")
             return
         }
-        guard let url = URL(string: "ws://127.0.0.1:7575/api/ai/webrtc") else {
+        guard let url = Self.localBridgeURL() else {
             onError?("本地 WebRTC 桥地址无效")
             return
         }
@@ -329,7 +343,7 @@ final class WebRTCVoiceSession: NSObject, VoiceAISession, @unchecked Sendable {
             if let token = Self.loadLocalAPIToken() {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
-            let task = URLSession.shared.webSocketTask(with: request)
+            let task = Self.bridgeSession.webSocketTask(with: request)
             self.task = task
             task.resume()
             let initPayload: [String: Any] = [
