@@ -111,15 +111,35 @@ final class RingtoneStore: ObservableObject {
     func pickAndAdd() {
         let panel = NSOpenPanel()
         panel.title = "选择铃声文件"
-        panel.allowedContentTypes = [.aiff, .wav, .mp3, .mpeg4Audio]
+        var types: [UTType] = [.aiff, .wav, .mp3, .mpeg4Audio]
+        if let caf = UTType(filenameExtension: "caf") {
+            types.append(caf)
+        }
+        panel.allowedContentTypes = types
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        let fm = FileManager.default
         let dir = Self.ringtoneDirectory
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent(url.lastPathComponent)
-        try? FileManager.default.copyItem(at: url, to: dest)
-        scanCustom()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        var dest = dir.appendingPathComponent(url.lastPathComponent)
+        var suffix = 2
+        while fm.fileExists(atPath: dest.path) {
+            let candidate = ext.isEmpty ? "\(stem) (\(suffix))" : "\(stem) (\(suffix)).\(ext)"
+            dest = dir.appendingPathComponent(candidate)
+            suffix += 1
+        }
+        do {
+            try fm.copyItem(at: url, to: dest)
+            scanCustom()
+            if let added = customRingtones.first(where: { $0.url == dest }) {
+                select(added)
+            }
+        } catch {
+            Toast.shared.show("添加铃声失败：\(error.localizedDescription)", .failure)
+        }
     }
 
     func revealFolder() {

@@ -6,8 +6,18 @@ import AppKit
 struct MoreView: View {
     @EnvironmentObject private var calls: CallCenter
 
-    @State private var modem: ModemStatus?
-    @State private var traffic: NetworkTrafficSnapshot?
+    private struct MessageNotice: Equatable {
+        let id = UUID()
+        let text: String
+        let isFailure: Bool
+    }
+
+    private struct SwitchNotice: Equatable {
+        let id = UUID()
+        let text: String
+        let ok: Bool
+    }
+
     @State private var policy: CellularPolicyStatus?
     @State private var usbProfile: USBProfileStatus?
     @State private var esim: ESIMOverview?
@@ -26,14 +36,14 @@ struct MoreView: View {
     @State private var atCommand = "AT+CSQ"
     @State private var atResponse = ""
     @State private var atBusy = false
-    @State private var message = ""
+    @State private var messageNotice: MessageNotice?
     @State private var busy = false
     @State private var showMobileProfileConfirm = false
     // Progress of an eSIM switch, shown inside the eSIM section.
     @State private var switchingTo: ESIMProfile?
     @State private var switchStage = ""
     @State private var switchStarted: Date?
-    @State private var switchResult: (String, Bool)?
+    @State private var switchResult: SwitchNotice?
     // Which card the eSIM section manages: the module's or a USB reader's.
     @State private var readers: [CardReader] = []
     @State private var useReader = false
@@ -41,6 +51,8 @@ struct MoreView: View {
     @State private var showMacProfileConfirm = false
     @State private var esimLoadStarted = Date()
     @State private var esimError: String?
+    @State private var esimReloadTask: Task<Void, Never>?
+    @State private var switchTask: Task<Void, Never>?
 
     private var profiles: [ESIMProfile] {
         esim?.profiles?.flatMap { $0.profiles ?? [] } ?? []
@@ -50,21 +62,8 @@ struct MoreView: View {
         esim?.chipInfo?.eids ?? []
     }
 
-    private var signalText: String {
-        guard let dbm = modem?.signalDBM else { return "--" }
-        return "\(dbm) dBm"
-    }
-
-    private var trafficText: String {
-        guard let traffic, traffic.available else { return "--" }
-        let bytes = Double(traffic.sessionTotal)
-        if bytes >= 1_073_741_824 {
-            return String(format: "%.1f GB", bytes / 1_073_741_824)
-        }
-        if bytes >= 1_048_576 {
-            return String(format: "%.1f MB", bytes / 1_048_576)
-        }
-        return "\(Int(bytes / 1024)) KB"
+    private var esimActionsUnavailable: Bool {
+        busy || switchingTo != nil || (!useReader && esim?.offline != nil)
     }
 
     private var esimCardType: String {
@@ -80,8 +79,8 @@ struct MoreView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !message.isEmpty {
-                Text(message)
+            if let notice = messageNotice, !notice.text.isEmpty {
+                Text(notice.text)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
@@ -102,14 +101,14 @@ struct MoreView: View {
                         do {
                             runCheck(try await calls.apiClient.check4GRoute())
                         } catch {
-                            message = error.localizedDescription
+                            postMessage(error.localizedDescription, failure: true)
                         }
                     }
                     MoreActionButton(title: L10n.t("检查代理出口")) {
                         do {
                             runCheck(try await calls.apiClient.checkProxyRoute())
                         } catch {
-                            message = error.localizedDescription
+                            postMessage(error.localizedDescription, failure: true)
                         }
                     }
                     MoreActionButton(title: L10n.t("重启模块"), destructive: true) {
@@ -346,7 +345,7 @@ struct MoreView: View {
                                     }
                                 } else if !profile.enabled {
                                     Button {
-                                        Task { await switchProfile(profile) }
+                                        startSwitchProfile(profile)
                                     } label: {
                                         Text(L10n.t("切换"))
                                             .lineLimit(1)
@@ -354,7 +353,7 @@ struct MoreView: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
-                                    .disabled(busy || switchingTo != nil || esim?.offline != nil)
+                                    .disabled(esimActionsUnavailable)
                                 }
                                 Button {
                                     renameProfile = profile
@@ -365,6 +364,7 @@ struct MoreView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+                                .disabled(esimActionsUnavailable)
                                 Button {
                                     editNoteProfile = profile
                                 } label: {
@@ -383,7 +383,7 @@ struct MoreView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                                .disabled(profile.enabled)
+                                .disabled(profile.enabled || esimActionsUnavailable)
                                 Spacer()
                             }
                         }
@@ -398,10 +398,12 @@ struct MoreView: View {
                             await probePhonebook()
                         }
                         .frame(maxWidth: 130)
+                        .disabled(esimActionsUnavailable)
                         MoreActionButton(title: L10n.t("下载新 Profile")) {
                             showDownload = true
                         }
                         .frame(maxWidth: 150)
+                        .disabled(esimActionsUnavailable)
                         Spacer()
                     }
                     if probeBusy {
@@ -429,10 +431,10 @@ struct MoreView: View {
                         Toast.shared.show(L10n.t("正在修改名称…"), .progress)
                         do {
                             try await calls.apiClient.renameESIMProfile(iccid: profile.iccid ?? "", name: name, reader: useReader)
-                            message = L10n.t("Profile 名称已修改")
-                            await reloadESIM()
+                            postMessage(L10n.t("Profile 名称已修改"), failure: false)
+                            startReloadESIM()
                         } catch {
-                            message = error.localizedDescription
+                            postMessage(error.localizedDescription, failure: true)
                         }
                     }
                 }
@@ -442,10 +444,10 @@ struct MoreView: View {
                     Task {
                         do {
                             try await calls.apiClient.saveESIMNote(iccid: profile.iccid ?? "", label: label, phone: phone, tags: tags)
-                            message = L10n.t("模块资料已保存")
+                            postMessage(L10n.t("模块资料已保存"), failure: false)
                             await reloadNotes()
                         } catch {
-                            message = error.localizedDescription
+                            postMessage(error.localizedDescription, failure: true)
                         }
                     }
                 }
@@ -457,10 +459,10 @@ struct MoreView: View {
                             Toast.shared.show(L10n.t("正在删除 ") + profile.displayName + "…", .progress)
                             do {
                                 try await calls.apiClient.deleteESIMProfile(iccid: profile.iccid ?? "", reader: useReader)
-                                message = L10n.t("Profile 已删除")
-                                await reloadESIM()
+                                postMessage(L10n.t("Profile 已删除"), failure: false)
+                                startReloadESIM()
                             } catch {
-                                message = error.localizedDescription
+                                postMessage(error.localizedDescription, failure: true)
                             }
                         }
                     }
@@ -479,8 +481,8 @@ struct MoreView: View {
                         confirmationCode: confirmationCode, imei: imei, aid: aid, reader: useReader
                     )
                     let done = result.message ?? L10n.t("Profile 下载完成")
-                    switchResult = (done + (useReader ? L10n.t("（写在读卡器里的卡上）") : ""), true)
-                    await reloadESIM()
+                    postSwitchResult(done + (useReader ? L10n.t("（写在读卡器里的卡上）") : ""), ok: true)
+                    startReloadESIM()
                     return done
                 }
             }
@@ -520,9 +522,11 @@ struct MoreView: View {
             .modifier(PhoneCard())
         }
         .task {
+            guard !DJOneHubAPI.reviewSafe else { return }
             await refreshAll()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled else { break }
                 // 轻量状态（4G 策略开关）自动刷新，与网页端/后台变更保持同步
                 if let p = try? await calls.apiClient.cellularPolicy() {
                     policy = p
@@ -533,13 +537,11 @@ struct MoreView: View {
                 }
             }
         }
-        .onChange(of: switchResult?.0) { text in
-            guard let text, let ok = switchResult?.1 else { return }
-            Toast.shared.show(text, ok ? .success : .failure)
-        }
-        .onChange(of: message) { text in
-            guard !text.isEmpty else { return }
-            Toast.shared.show(text, Self.looksLikeFailure(text) ? .failure : .success)
+        .onDisappear {
+            esimReloadTask?.cancel()
+            esimReloadTask = nil
+            switchTask?.cancel()
+            switchTask = nil
         }
         .confirmationDialog("切换到 iPhone / iPad 模式？", isPresented: $showMobileProfileConfirm, titleVisibility: .visible) {
             Button("关闭 USB 音频并保存") { Task { await applyUSBProfile("mobile") } }
@@ -555,6 +557,17 @@ struct MoreView: View {
         }
     }
 
+    private func postMessage(_ text: String, failure: Bool? = nil) {
+        let isFailure = failure ?? Self.looksLikeFailure(text)
+        messageNotice = MessageNotice(text: text, isFailure: isFailure)
+        Toast.shared.show(text, isFailure ? .failure : .success)
+    }
+
+    private func postSwitchResult(_ text: String, ok: Bool) {
+        switchResult = SwitchNotice(text: text, ok: ok)
+        Toast.shared.show(text, ok ? .success : .failure)
+    }
+
     private var cellularBinding: Binding<Bool> {
         Binding(
             get: { policy?.forceOff != true },
@@ -563,9 +576,9 @@ struct MoreView: View {
                 Task {
                     do {
                         policy = try await calls.apiClient.setCellularPolicy(forceOff: !allow)
-                        message = allow ? L10n.t("已允许 4G 上网") : L10n.t("已禁止 4G 上网")
+                        postMessage(allow ? L10n.t("已允许 4G 上网") : L10n.t("已禁止 4G 上网"), failure: false)
                     } catch {
-                        message = error.localizedDescription
+                        postMessage(error.localizedDescription, failure: true)
                     }
                     busy = false
                 }
@@ -576,21 +589,17 @@ struct MoreView: View {
     private func refreshAll() async {
         busy = true
         defer { busy = false }
-        async let m: ModemStatus? = try? calls.apiClient.modemStatus()
-        async let t: NetworkTrafficSnapshot? = try? calls.apiClient.networkTraffic()
         async let p: CellularPolicyStatus? = try? calls.apiClient.cellularPolicy()
         async let u: USBProfileStatus? = try? calls.apiClient.usbProfile()
         async let r: [CardReader]? = try? calls.apiClient.cardReaders()
         async let h: ESIMHealth? = try? calls.apiClient.esimHealth()
         async let n: ESIMNotesResponse? = try? calls.apiClient.esimNotesResponse()
-        modem = await m
-        traffic = await t
         policy = await p
         usbProfile = await u
         readers = await r ?? []
         if readers.isEmpty { useReader = false }
         esimHealth = await h
-        await reloadESIM()
+        startReloadESIM()
         let notes = await n
         esimNotes = notes?.notes ?? [:]
         esimNumbers = notes?.numbers ?? [:]
@@ -617,9 +626,9 @@ struct MoreView: View {
         defer { busy = false }
         do {
             usbProfile = try await calls.apiClient.setUSBProfile(mode)
-            message = usbProfile?.message ?? (mode == "mobile" ? "已保存 iPhone / iPad 模式" : "正在恢复 Mac 完整模式")
+            postMessage(usbProfile?.message ?? (mode == "mobile" ? "已保存 iPhone / iPad 模式" : "正在恢复 Mac 完整模式"), failure: false)
         } catch {
-            message = error.localizedDescription
+            postMessage(error.localizedDescription, failure: true)
         }
     }
 
@@ -628,16 +637,16 @@ struct MoreView: View {
         if let detail = result.detail, !detail.isEmpty {
             text += "（\(detail)）"
         }
-        message = text
+        postMessage(text, failure: !result.ok)
     }
 
     private func reboot() async {
         Toast.shared.show(L10n.t("正在重启模块…"), .progress)
         do {
             try await calls.apiClient.rebootModule()
-            message = L10n.t("已发送模块重启指令")
+            postMessage(L10n.t("已发送模块重启指令"), failure: false)
         } catch {
-            message = error.localizedDescription
+            postMessage(error.localizedDescription, failure: true)
         }
     }
 
@@ -669,17 +678,17 @@ struct MoreView: View {
             .padding(12)
             .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             .padding([.horizontal, .top], 10)
-        } else if let (text, ok) = switchResult {
+        } else if let result = switchResult {
             HStack(spacing: 8) {
-                Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(ok ? Color.green : Color.orange)
-                Text(text).font(.footnote).fixedSize(horizontal: false, vertical: true)
+                Image(systemName: result.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(result.ok ? Color.green : Color.orange)
+                Text(result.text).font(.footnote).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button { switchResult = nil } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
             }
             .padding(12)
-            .background((ok ? Color.green : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            .background((result.ok ? Color.green : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             .padding([.horizontal, .top], 10)
         }
     }
@@ -701,40 +710,71 @@ struct MoreView: View {
         .onChange(of: useReader) { _ in
             esim = nil
             switchResult = nil
-            Task { await reloadESIM() }
+            startReloadESIM()
+        }
+    }
+
+    private func startReloadESIM() {
+        esimReloadTask?.cancel()
+        let readerMode = useReader
+        esimReloadTask = Task {
+            await reloadESIM(readerMode: readerMode)
         }
     }
 
     /// Reloads the eSIM overview of the card being managed.
-    private func reloadESIM() async {
-        if useReader {
-            readers = (try? await calls.apiClient.cardReaders()) ?? readers
-            do { esim = try await calls.apiClient.esimOverview(reader: true); readerError = nil }
-            catch { esim = nil; readerError = error.localizedDescription }
+    private func reloadESIM(readerMode: Bool) async {
+        if readerMode {
+            if let found = try? await calls.apiClient.cardReaders(), !Task.isCancelled {
+                readers = found
+            }
+            guard !Task.isCancelled, useReader == readerMode else { return }
+            do {
+                let loaded = try await calls.apiClient.esimOverview(reader: true)
+                guard !Task.isCancelled, useReader == readerMode else { return }
+                esim = loaded
+                readerError = nil
+            } catch {
+                guard !Task.isCancelled, useReader == readerMode else { return }
+                esim = nil
+                readerError = error.localizedDescription
+            }
         } else {
             esimLoadStarted = Date()
             esimError = nil
-            await loadESIMOnce()
+            await loadESIMOnce(expectedReaderMode: readerMode)
             // While the module or its backend is restarting: show why, keep retrying (up to 10 minutes).
             var tries = 0
-            while esim == nil || esim?.offline != nil, tries < 200, !Task.isCancelled {
+            while esim == nil || esim?.offline != nil, tries < 200, !Task.isCancelled, useReader == readerMode {
                 tries += 1
                 try? await Task.sleep(for: .seconds(3))
-                await loadESIMOnce()
+                guard !Task.isCancelled, useReader == readerMode else { return }
+                await loadESIMOnce(expectedReaderMode: readerMode)
             }
             // A saved copy was shown: poll until the card has been read again.
             tries = 0
-            while esim?.refreshing == true, tries < 40, !Task.isCancelled {
+            while esim?.refreshing == true, tries < 40, !Task.isCancelled, useReader == readerMode {
                 tries += 1
                 try? await Task.sleep(for: .seconds(3))
-                if let fresh = try? await calls.apiClient.esimOverview() { esim = fresh }
+                guard !Task.isCancelled, useReader == readerMode else { return }
+                if let fresh = try? await calls.apiClient.esimOverview(), !Task.isCancelled, useReader == readerMode {
+                    esim = fresh
+                }
             }
         }
     }
 
-    private func loadESIMOnce() async {
-        do { esim = try await calls.apiClient.esimOverview(); esimError = nil }
-        catch { if esim?.offline == nil { esim = nil }; esimError = error.localizedDescription }
+    private func loadESIMOnce(expectedReaderMode: Bool) async {
+        do {
+            let loaded = try await calls.apiClient.esimOverview()
+            guard !Task.isCancelled, useReader == expectedReaderMode else { return }
+            esim = loaded
+            esimError = nil
+        } catch {
+            guard !Task.isCancelled, useReader == expectedReaderMode else { return }
+            if esim?.offline == nil { esim = nil }
+            esimError = error.localizedDescription
+        }
     }
 
     private func esimProblem(_ text: String) -> some View {
@@ -761,25 +801,38 @@ struct MoreView: View {
         return !trim(a).isEmpty && trim(a) == trim(b)
     }
 
+    private func startSwitchProfile(_ profile: ESIMProfile) {
+        switchTask?.cancel()
+        switchTask = Task {
+            await switchProfile(profile)
+        }
+    }
+
     /// Switches the card, then follows the module restart until the new
     /// Profile is registered, so the user sees every stage.
     private func switchProfile(_ profile: ESIMProfile) async {
         guard let iccid = profile.iccid else { return }
+        let readerMode = useReader
         switchingTo = profile
         switchResult = nil
         switchStarted = Date()
         switchStage = L10n.t("正在给卡发送切换指令（约 10–60 秒）")
         Toast.shared.show(L10n.t("正在切换到 ") + profile.displayName + "…", .progress)
         defer { switchingTo = nil }
-        if useReader {
+        if readerMode {
             // The reader card is offline: the switch is done once the card says so.
             do {
                 _ = try await calls.apiClient.switchESIM(iccid: iccid, reader: true)
-                await reloadESIM()
+                guard !Task.isCancelled else { Toast.shared.dismiss(); return }
+                await reloadESIM(readerMode: true)
                 let seconds = Int(Date().timeIntervalSince(switchStarted ?? Date()))
-                switchResult = (L10n.t("读卡器里的卡已启用 ") + profile.displayName + L10n.t("，用时 \(seconds) 秒。插进模块后就用这个号码。"), true)
+                postSwitchResult(
+                    L10n.t("读卡器里的卡已启用 ") + profile.displayName + L10n.f("，用时 %@ 秒。插进模块后就用这个号码。", String(seconds)),
+                    ok: true
+                )
             } catch {
-                switchResult = (L10n.t("切换失败：") + error.localizedDescription, false)
+                guard !Task.isCancelled else { Toast.shared.dismiss(); return }
+                postSwitchResult(L10n.t("切换失败：") + error.localizedDescription, ok: false)
             }
             return
         }
@@ -788,15 +841,19 @@ struct MoreView: View {
         } catch let error as URLError where error.code == .timedOut {
             // The backend keeps switching even if this request gave up.
         } catch {
-            switchResult = (L10n.t("切换失败：") + error.localizedDescription, false)
+            guard !Task.isCancelled else { Toast.shared.dismiss(); return }
+            postSwitchResult(L10n.t("切换失败：") + error.localizedDescription, ok: false)
             return
         }
+        guard !Task.isCancelled else { Toast.shared.dismiss(); return }
         switchStage = L10n.t("卡已切换，模块正在重启并注册新号码（约 1–3 分钟）")
         let deadline = Date().addingTimeInterval(300)
         var onCard = false
-        while Date() < deadline {
+        while Date() < deadline && !Task.isCancelled {
             try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { Toast.shared.dismiss(); return }
             guard let health = try? await calls.apiClient.esimHealth() else { continue }
+            guard !Task.isCancelled else { Toast.shared.dismiss(); return }
             if Self.sameICCID(health.moduleICCID, iccid) {
                 if !onCard {
                     onCard = true
@@ -804,24 +861,31 @@ struct MoreView: View {
                 }
                 if health.registered == true {
                     esimHealth = health
-                    await reloadESIM()
+                    await reloadESIM(readerMode: false)
                     let seconds = Int(Date().timeIntervalSince(switchStarted ?? Date()))
                     let network = [OperatorName.display(health.operatorName), health.registration].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                     await reloadNotes()
                     let number = (health.phoneNumber ?? "").isEmpty
                         ? L10n.t("卡里没写号码，可以点「填写号码」记下来。")
                         : L10n.t("本机号码 ") + (health.phoneNumber ?? "") + "。"
-                    switchResult = (L10n.t("已切换到 ") + profile.displayName + (network.isEmpty ? "" : "，" + network) + L10n.t("，用时 \(seconds) 秒。") + number + L10n.t("代理会自动恢复。"), true)
+                    postSwitchResult(
+                        L10n.t("已切换到 ") + profile.displayName + (network.isEmpty ? "" : "，" + network) + L10n.f("，用时 %@ 秒。", String(seconds)) + number + L10n.t("代理会自动恢复。"),
+                        ok: true
+                    )
                     return
                 }
             }
         }
-        await reloadESIM()
+        guard !Task.isCancelled else { Toast.shared.dismiss(); return }
+        await reloadESIM(readerMode: false)
         esimHealth = try? await calls.apiClient.esimHealth()
         let issue = esimHealth?.networkIssue.map { "：" + $0.title + "。" + $0.detail }
-        switchResult = (onCard
-            ? L10n.t("已切换到 ") + profile.displayName + (issue ?? L10n.t("，但 5 分钟内没注册上网络：可能没开通、已停机或当地没有信号。"))
-            : L10n.t("5 分钟内没读到新号码。可以点「重启模块」再看看。"), false)
+        postSwitchResult(
+            onCard
+                ? L10n.t("已切换到 ") + profile.displayName + (issue ?? L10n.t("，但 5 分钟内没注册上网络：可能没开通、已停机或当地没有信号。"))
+                : L10n.t("5 分钟内没读到新号码。可以点「重启模块」再看看。"),
+            ok: false
+        )
     }
 
     @ViewBuilder
@@ -903,7 +967,7 @@ struct MoreView: View {
         do {
             networkDiag = try await calls.apiClient.networkDiagnostic()
         } catch {
-            message = error.localizedDescription
+            postMessage(error.localizedDescription, failure: true)
         }
     }
 
@@ -913,7 +977,7 @@ struct MoreView: View {
         do {
             probeResult = try await calls.apiClient.probeESIMPhonebook()
         } catch {
-            message = error.localizedDescription
+            postMessage(error.localizedDescription, failure: true)
         }
     }
 
@@ -1154,6 +1218,7 @@ struct DeviceStatusCard: View {
         }
         .modifier(PhoneCard())
         .task {
+            guard !DJOneHubAPI.reviewSafe else { return }
             while !Task.isCancelled {
                 await sampleOnce()
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -1343,11 +1408,13 @@ struct GPSPanel: View {
             }
         }
         .task {
+            guard !DJOneHubAPI.reviewSafe else { return }
             while !Task.isCancelled {
                 if let current = try? await calls.apiClient.gpsStatus() {
                     gps = current
                 }
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                let intervalNs: UInt64 = (gps?.enabled == true) ? 5_000_000_000 : 30_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
     }
@@ -1369,6 +1436,7 @@ struct GPSPanel: View {
                             gps = GPSStatus(enabled: false, lastFix: nil)
                             message = L10n.t("已停止定位")
                         }
+                        NotificationCenter.default.post(name: Notification.Name("DJOneHubGPSChanged"), object: nil)
                     } catch {
                         message = error.localizedDescription
                     }

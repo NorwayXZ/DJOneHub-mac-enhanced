@@ -55,11 +55,22 @@ enum AppInstaller {
         let ditto = Process()
         ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         ditto.arguments = ["--noqtn", bundle.path, staged.path]
+        ditto.standardOutput = FileHandle.nullDevice
+        ditto.standardError = FileHandle.nullDevice
         guard (try? ditto.run()) != nil else { return }
         ditto.waitUntilExit()
         guard ditto.terminationStatus == 0 else { try? FileManager.default.removeItem(at: staged); return }
-        try? FileManager.default.removeItem(at: target)
-        try? FileManager.default.moveItem(at: staged, to: target)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: target.path) {
+            // Atomic replacement: preserves existing /Applications/DJOneHub.app if swap fails.
+            if (try? fm.replaceItemAt(target, withItemAt: staged, backupItemName: ".DJOneHub.app.backup", options: [])) == nil {
+                try? fm.removeItem(at: staged)
+            }
+        } else {
+            if (try? fm.moveItem(at: staged, to: target)) == nil {
+                try? fm.removeItem(at: staged)
+            }
+        }
     }
 
     /// 早期版本会把通知助手直接拷进「应用程序」；同一应用标识的旧副本会在启动台里重复出现，

@@ -83,8 +83,13 @@ enum L10n {
     }
 
     static func f(_ template: String, _ args: String...) -> String {
-        let translated = t(template)
-        return args.reduce(translated) { $0.replacingOccurrences(of: "%@", with: $1) }
+        var result = t(template)
+        for arg in args {
+            if let range = result.range(of: "%@") {
+                result.replaceSubrange(range, with: arg)
+            }
+        }
+        return result
     }
 
     static let en: [String: String] = [
@@ -311,5 +316,11 @@ enum L10n {
         "当前卡片": "Current Card",
         "读取能力": "Read Capability",
         "无": "None",
+        "已从 %@ 识别出短信二维码": "Recognized SMS QR code from %@",
+        "已从 %@ 识别：": "Recognized from %@: ",
+        "，用时 %@ 秒。": " in %@s. ",
+        "，用时 %@ 秒。插进模块后就用这个号码。": " in %@s. Insert into the module to use this number.",
+        "返回重新扫码": "Back & Rescan",
+        "查询呼叫转移状态": "Check Call Forwarding",
     ]
 }

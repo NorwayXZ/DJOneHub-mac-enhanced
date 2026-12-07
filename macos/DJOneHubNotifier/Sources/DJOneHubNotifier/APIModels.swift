@@ -60,7 +60,7 @@ struct SMSMessage: Codable, Equatable, Sendable {
 }
 
 /// A message sent from a module's SIM (from the app, Telegram or keep-alive).
-struct SentMessage: Codable, Sendable {
+struct SentMessage: Codable, Equatable, Sendable {
     let phone: String
     let content: String
     let sentAt: Date
@@ -228,7 +228,98 @@ enum ModuleScope {
     }
 }
 
+/// Thread-safe cached RFC3339 / RFC3339Nano date parser & formatter.
+/// Avoids per-render ISO8601DateFormatter allocations and supports Go's
+/// fractional seconds on macOS 13 where JSONDecoder.DateDecodingStrategy.iso8601 fails.
+enum RFC3339Date {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let standard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func parse(_ string: String) -> Date? {
+        guard !string.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return fractional.date(from: string) ?? standard.date(from: string)
+    }
+
+    static func format(_ date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return standard.string(from: date)
+    }
+}
+
+/// Reads and caches the local daemon's Bearer token from
+/// ~/Library/Application Support/DJOneHub/api-token with mtime invalidation.
+enum LocalAPIToken {
+    private static let lock = NSLock()
+    private static let fileURL: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/DJOneHub/api-token")
+    nonisolated(unsafe) private static var cachedToken: String?
+    nonisolated(unsafe) private static var cachedModDate: Date?
+
+    static func current(forceReload: Bool = false) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let modDate = attrs[.modificationDate] as? Date
+        else {
+            cachedToken = nil
+            cachedModDate = nil
+            return nil
+        }
+        if !forceReload, cachedModDate == modDate, let cachedToken {
+            return cachedToken
+        }
+        guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            cachedToken = nil
+            cachedModDate = nil
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        cachedModDate = modDate
+        cachedToken = trimmed.isEmpty ? nil : trimmed
+        return cachedToken
+    }
+}
+
 struct DJOneHubAPI: Sendable {
+    private static let configLock = NSLock()
+    nonisolated(unsafe) private static var _sharedBaseURL = URL(string: "http://127.0.0.1:7575/")!
+    nonisolated(unsafe) private static var _reviewSafe = false
+
+    static var sharedBaseURL: URL {
+        get { configLock.lock(); defer { configLock.unlock() }; return _sharedBaseURL }
+        set { configLock.lock(); _sharedBaseURL = newValue; configLock.unlock() }
+    }
+
+    static var reviewSafe: Bool {
+        get { configLock.lock(); defer { configLock.unlock() }; return _reviewSafe }
+        set { configLock.lock(); _reviewSafe = newValue; configLock.unlock() }
+    }
+
+    static var shared: DJOneHubAPI { DJOneHubAPI(baseURL: sharedBaseURL) }
+
+    /// Ephemeral session with no URLCache or cookies so high-frequency local
+    /// daemon polling never churns disk cache SQLite files or bloats logs.
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
     let baseURL: URL
 
     func makeRequest(_ path: String) -> URLRequest {
@@ -237,15 +328,48 @@ struct DJOneHubAPI: Sendable {
         var url = baseURL.appending(path: parts.first ?? path)
         if parts.count == 2, let withQuery = URL(string: url.absoluteString + "?" + parts[1]) { url = withQuery }
         var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         if let module = ModuleScope.current {
             request.setValue(module, forHTTPHeaderField: ModuleScope.header)
+        }
+        if let token = LocalAPIToken.current() {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         return request
     }
 
+    /// Executes a request using the shared ephemeral session and retries once
+    /// after reloading the local Bearer token if the daemon responds with 401.
+    func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await Self.session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.invalidResponse
+        }
+        if http.statusCode == 401, let freshToken = LocalAPIToken.current(forceReload: true) {
+            var retry = request
+            retry.setValue("Bearer \(freshToken)", forHTTPHeaderField: "Authorization")
+            let (retryData, retryResponse) = try await Self.session.data(for: retry)
+            guard let retryHTTP = retryResponse as? HTTPURLResponse else {
+                throw APIError.invalidResponse
+            }
+            return (retryData, retryHTTP)
+        }
+        return (data, http)
+    }
+
     private static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let raw = try container.decode(String.self)
+            if let date = RFC3339Date.parse(raw) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Invalid RFC3339 date: \(raw)"
+            )
+        }
         return decoder
     }()
 
@@ -268,12 +392,8 @@ struct DJOneHubAPI: Sendable {
     func isUsingCellularRoute() async throws -> Bool {
         var request = makeRequest("api/network/check-4g")
         request.httpMethod = "POST"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 5
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
+        let (data, http) = try await perform(request)
         try Self.requireSuccess(http, data: data)
         return try Self.decoder.decode(NetworkCheckResult.self, from: data).ok
     }
@@ -311,22 +431,16 @@ struct DJOneHubAPI: Sendable {
         var request = makeRequest("api/calls/reject")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
+        request.timeoutInterval = 8
+        let (data, http) = try await perform(request)
         try Self.requireSuccess(http, data: data)
         return try Self.decoder.decode(RejectResponse.self, from: data)
     }
 
     func get<T: Decodable>(path: String, timeout: TimeInterval = 5) async throws -> T {
         var request = makeRequest(path)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = timeout
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
+        let (data, http) = try await perform(request)
         try Self.requireSuccess(http, data: data)
         return try Self.decoder.decode(T.self, from: data)
     }
@@ -392,10 +506,7 @@ extension DJOneHubAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["phone": phone, "message": message])
         request.timeoutInterval = 8
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
+        let (data, http) = try await perform(request)
         try Self.requireSuccess(http, data: data)
         return try Self.decoder.decode(SMSSendResult.self, from: data)
     }
@@ -415,10 +526,7 @@ extension DJOneHubAPI {
         request.httpBody = try JSONEncoder().encode(body)
         // eSIM rename/delete go to the card over AT+CSIM or a reader: slow.
         request.timeoutInterval = path.hasPrefix("api/esim") ? 90 : 8
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
+        let (data, http) = try await perform(request)
         try Self.requireSuccess(http, data: data)
     }
 
@@ -428,10 +536,7 @@ extension DJOneHubAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
         request.timeoutInterval = 5
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
+        let (data, http) = try await perform(request)
         try Self.requireSuccess(http, data: data)
     }
 
@@ -446,10 +551,7 @@ extension DJOneHubAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
         request.timeoutInterval = timeout
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
+        let (data, http) = try await perform(request)
         try Self.requireSuccess(http, data: data)
         do {
             return try Self.decoder.decode(Response.self, from: data)
@@ -585,7 +687,7 @@ struct ESIMEID: Codable, Sendable, Identifiable {
     let firmware: String?
     let specGuess: String?
 
-    var id: String { eid ?? aid ?? UUID().uuidString }
+    var id: String { eid ?? aid ?? "\(firmware ?? "")|\(freeNvram ?? "")|\(specGuess ?? "")" }
 
     enum CodingKeys: String, CodingKey {
         case eid, aid, firmware
@@ -613,7 +715,7 @@ struct ESIMProfile: Codable, Sendable, Identifiable {
     let state: Int?
     let stateText: String?
 
-    var id: String { iccid ?? name ?? UUID().uuidString }
+    var id: String { iccid ?? "\(name ?? "")|\(serviceProviderName ?? "")|\(state ?? -1)" }
     var enabled: Bool { state == 1 }
 
     enum CodingKeys: String, CodingKey {

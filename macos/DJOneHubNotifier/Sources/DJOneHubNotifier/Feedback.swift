@@ -11,9 +11,7 @@ struct NetworkIssue: Codable, Sendable, Equatable {
 
     var sinceDate: Date? {
         guard let since else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: since) ?? ISO8601DateFormatter().date(from: since)
+        return RFC3339Date.parse(since)
     }
 }
 

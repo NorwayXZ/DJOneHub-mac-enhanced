@@ -100,8 +100,16 @@ struct QRSMSSheet: View {
             }
 
             if let verifyURL, sms == nil {
-                Text(L10n.t("这是谷歌的手机验证网页，已按手机方式打开。网页上如果有「发送短信 / Send SMS」按钮就点一下，DJOneHub 会接住这条短信，再用模块里的卡发出。"))
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: 8) {
+                    Text(L10n.t("这是谷歌的手机验证网页，已按手机方式打开。网页上如果有「发送短信 / Send SMS」按钮就点一下，DJOneHub 会接住这条短信，再用模块里的卡发出。"))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(L10n.t("返回重新扫码")) {
+                        self.verifyURL = nil
+                        note = nil
+                    }
+                    .controlSize(.small)
+                }
                 PhoneWebView(url: verifyURL) { code in
                     sms = code
                     sent = false
@@ -151,7 +159,7 @@ struct QRSMSSheet: View {
                 if !sent {
                     Button(L10n.t("发送短信")) { Task { await send() } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(sms == nil || sending)
+                        .disabled(sms == nil || sms!.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending)
                         .keyboardShortcut(.defaultAction)
                 }
             }
@@ -191,7 +199,7 @@ struct QRSMSSheet: View {
         if let code = found.sms {
             sms = code
             sent = false
-            note = (L10n.t("已从\(source)识别出短信二维码"), true)
+            note = (L10n.f("已从 %@ 识别出短信二维码", source), true)
         } else if let other = found.other, let page = QRSMS.verifyPage(other) {
             openVerifyPage(page)
         } else if let other = found.other {
@@ -206,20 +214,25 @@ struct QRSMSSheet: View {
     private func captureScreen() async {
         capturing = true
         let window = NSApp.keyWindow
+        let mainWin = NSApp.mainWindow
         let board = NSPasteboard.general
         let before = board.changeCount
         window?.orderOut(nil)
-        NSApp.mainWindow?.orderOut(nil)
+        mainWin?.orderOut(nil)
         await Task.detached {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             process.arguments = ["-i", "-c", "-x"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
             try? process.run()
             process.waitUntilExit()
         }.value
         NSApp.activate(ignoringOtherApps: true)
-        NSApp.mainWindow?.makeKeyAndOrderFront(nil)
-        window?.makeKeyAndOrderFront(nil)
+        mainWin?.makeKeyAndOrderFront(nil)
+        if let window, window !== mainWin {
+            window.makeKeyAndOrderFront(nil)
+        }
         capturing = false
         if board.changeCount == before {
             note = (L10n.t("没有截到图（按了 Esc，或系统没允许截屏）。也可以按 ⌘⇧⌃4 框选二维码后点「粘贴截图」。"), false)
@@ -285,10 +298,12 @@ struct QRSMSSheet: View {
 
     private func send() async {
         guard let sms else { return }
+        let trimmedBody = sms.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBody.isEmpty else { return }
         sending = true
         defer { sending = false }
         do {
-            _ = try await calls.apiClient.sendSMS(to: sms.number, message: sms.body)
+            _ = try await calls.apiClient.sendSMS(to: sms.number, message: trimmedBody)
             sent = true
             note = (L10n.t("短信已发出。回到网页点「下一步 / 我已发送」，谷歌通常几秒到一分钟内确认。"), true)
             Toast.shared.show(L10n.t("验证短信已发出，回网页点下一步"), .success)

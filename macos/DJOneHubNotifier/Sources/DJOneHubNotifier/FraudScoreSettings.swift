@@ -38,13 +38,14 @@ extension DJOneHubAPI {
 
 /// 设置 → IP 欺诈值：Scamalytics 始终启用；填入 IPQualityScore API Key 后自动加查 IPQS。
 struct FraudScoreSettingsPanel: View {
-    private let api = DJOneHubAPI(baseURL: URL(string: "http://127.0.0.1:7575/")!)
+    private var api: DJOneHubAPI { DJOneHubAPI.shared }
     @State private var settings: IPQSSettings?
     @State private var draft = ""
     @State private var editing = false
     @State private var busy = false
     @State private var message: String?
     @State private var clean: CleanIPSettings?
+    @State private var cleanSaveTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -92,8 +93,13 @@ struct FraudScoreSettingsPanel: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
         .task {
+            guard !DJOneHubAPI.reviewSafe else { return }
             settings = try? await api.ipqsSettings()
             clean = try? await api.cleanIPSettings()
+        }
+        .onDisappear {
+            cleanSaveTask?.cancel()
+            cleanSaveTask = nil
         }
     }
 
@@ -102,9 +108,21 @@ struct FraudScoreSettingsPanel: View {
             guard var next = clean else { return }
             next[keyPath: key] = newValue
             clean = next
-            Task {
-                do { clean = try await api.setCleanIPSettings(next) }
-                catch { message = error.localizedDescription }
+            cleanSaveTask?.cancel()
+            cleanSaveTask = Task {
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
+                do {
+                    let saved = try await api.setCleanIPSettings(next)
+                    if !Task.isCancelled {
+                        clean = saved
+                        message = nil
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        message = error.localizedDescription
+                    }
+                }
             }
         })
     }

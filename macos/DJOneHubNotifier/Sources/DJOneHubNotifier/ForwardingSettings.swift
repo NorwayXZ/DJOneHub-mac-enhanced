@@ -62,7 +62,7 @@ extension DJOneHubAPI {
 
 /// 设置 → 短信转发：新短信推送到 Telegram 和/或微信（PushPlus、Server酱），可以同时开。
 struct SMSForwardPanel: View {
-    private let api = DJOneHubAPI(baseURL: URL(string: "http://127.0.0.1:7575/")!)
+    private var api: DJOneHubAPI { DJOneHubAPI.shared }
     @State private var settings: SMSForwardSettings?
     @State private var editing: String?
     @State private var token = ""
@@ -73,33 +73,66 @@ struct SMSForwardPanel: View {
     @State private var busy: String?
     @State private var message: (String, Bool)?
 
+    private var canSaveTelegram: Bool {
+        let trimmedChat = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChat.isEmpty else { return false }
+        return settings?.telegramConfigured == true || !trimmedToken.isEmpty
+    }
+
+    private var canSaveWeChat: Bool {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        return settings?.wechatConfigured == true || !trimmedKey.isEmpty
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("模块收到新短信后推送到你的手机，验证码放在标题最前面。两个渠道可以同时开。")
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             channel("Telegram", configured: settings?.telegramConfigured == true,
                     summary: [settings?.telegramTokenHint, settings?.telegramChatID.map { "Chat ID " + $0 }].compactMap { $0 }.joined(separator: " · "),
-                    id: "telegram") {
-                SecureField("机器人 Token（在 @BotFather 创建机器人后得到）", text: $token).textFieldStyle(.roundedBorder)
+                    id: "telegram",
+                    canSave: canSaveTelegram) {
+                SecureField(
+                    settings?.telegramConfigured == true
+                        ? "留空则保持原 Token 不变" + (settings?.telegramTokenHint.map { "（当前 \($0)）" } ?? "")
+                        : "机器人 Token（在 @BotFather 创建机器人后得到）",
+                    text: $token
+                ).textFieldStyle(.roundedBorder)
                 TextField("Chat ID（给 @userinfobot 发消息可查到）", text: $chatID).textFieldStyle(.roundedBorder)
-                TextField("接口地址（可不填；连不上 Telegram 时填反代地址）", text: $telegramAPI).textFieldStyle(.roundedBorder)
+                TextField("接口地址（可不填；仅支持 https:// 反代地址）", text: $telegramAPI).textFieldStyle(.roundedBorder)
                 Text("先在 Telegram 里给你的机器人发一句话，它才能给你发消息。宽带连不上 Telegram 时会自动改走 4G。")
                     .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } save: {
-                ["channel": "telegram", "telegram_token": token, "telegram_chat_id": chatID, "telegram_api": telegramAPI]
+                [
+                    "channel": "telegram",
+                    "telegram_token": token.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "telegram_chat_id": chatID.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "telegram_api": telegramAPI.trimmingCharacters(in: .whitespacesAndNewlines),
+                ]
             }
             channel("微信", configured: settings?.wechatConfigured == true,
                     summary: [settings?.wechatService == "serverchan" ? "Server酱" : "PushPlus", settings?.wechatKeyHint].compactMap { $0 }.joined(separator: " · "),
-                    id: "wechat") {
+                    id: "wechat",
+                    canSave: canSaveWeChat) {
                 Picker("推送服务", selection: $service) {
                     Text("PushPlus（pushplus.plus）").tag("pushplus")
                     Text("Server酱（sct.ftqq.com）").tag("serverchan")
                 }.pickerStyle(.radioGroup)
-                SecureField(service == "serverchan" ? "SendKey" : "Token", text: $key).textFieldStyle(.roundedBorder)
+                SecureField(
+                    settings?.wechatConfigured == true
+                        ? "留空则保持原 \(service == "serverchan" ? "SendKey" : "Token") 不变" + (settings?.wechatKeyHint.map { "（当前 \($0)）" } ?? "")
+                        : (service == "serverchan" ? "SendKey" : "Token"),
+                    text: $key
+                ).textFieldStyle(.roundedBorder)
                 Text("在对应网站用微信扫码登录、关注公众号后复制 Token / SendKey，短信会由该公众号推送到微信。")
                     .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } save: {
-                ["channel": "wechat", "wechat_service": service, "wechat_key": key]
+                [
+                    "channel": "wechat",
+                    "wechat_service": service,
+                    "wechat_key": key.trimmingCharacters(in: .whitespacesAndNewlines),
+                ]
             }
             if settings?.telegramConfigured == true {
                 Label("Telegram 可双向遥控：直接回复推送来的短信，就从收到它的卡回短信；发 /ip 看出口 IP，/rotate 换 IP，/clean 换干净 IP，/send 号码 内容 发短信，/esim 看和切换 eSIM 号码，/help 看全部。只听你这个 Chat ID 的指令。", systemImage: "arrow.left.arrow.right")
@@ -110,11 +143,15 @@ struct SMSForwardPanel: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
-        .task { settings = try? await api.smsForwardSettings() }
+        .task {
+            guard !DJOneHubAPI.reviewSafe else { return }
+            settings = try? await api.smsForwardSettings()
+        }
     }
 
     @ViewBuilder
     private func channel<Fields: View>(_ title: String, configured: Bool, summary: String, id: String,
+                                       canSave: Bool,
                                        @ViewBuilder fields: () -> Fields, save: @escaping () -> [String: String]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -140,7 +177,7 @@ struct SMSForwardPanel: View {
                 HStack {
                     Spacer()
                     Button("保存并发测试消息") { Task { await run(id, save()) } }
-                        .buttonStyle(.borderedProminent).controlSize(.small).disabled(busy != nil)
+                        .buttonStyle(.borderedProminent).controlSize(.small).disabled(busy != nil || !canSave)
                 }
             }
         }
@@ -174,7 +211,7 @@ struct SMSForwardPanel: View {
 /// 设置 → 呼叫转移：在运营商网络里设置，Mac 关机也照样转到你的手机。
 struct CallForwardPanel: View {
     @EnvironmentObject private var proxy: ProxyCenter
-    private let api = DJOneHubAPI(baseURL: URL(string: "http://127.0.0.1:7575/")!)
+    private var api: DJOneHubAPI { DJOneHubAPI.shared }
     @State private var status: CallForwardStatus?
     @State private var number = ""
     @State private var mode = "all"
@@ -193,10 +230,21 @@ struct CallForwardPanel: View {
                 .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let status {
                 current(status)
+            } else if busy {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在向运营商查询当前设置（约 10–60 秒）…").font(.caption).foregroundStyle(.secondary)
+                }
             } else if loaded {
-                Text("读取失败，点“刷新”重试").font(.caption).foregroundStyle(.orange)
+                Text("读取失败，点“查询呼叫转移状态”重试").font(.caption).foregroundStyle(.orange)
             } else {
-                HStack(spacing: 6) { ProgressView().controlSize(.small); Text("正在向运营商查询当前设置…").font(.caption).foregroundStyle(.secondary) }
+                HStack(spacing: 8) {
+                    Text("为避免占用模块，打开设置时不自动查询。").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(L10n.t("查询呼叫转移状态")) { Task { await load() } }
+                        .controlSize(.small)
+                        .disabled(busy || proxy.previewOnly || DJOneHubAPI.reviewSafe)
+                }
             }
             HStack(spacing: 8) {
                 TextField("转到的号码，例如 +8613800138000", text: $number).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
@@ -206,21 +254,22 @@ struct CallForwardPanel: View {
                 }.labelsHidden().frame(maxWidth: 200)
                 Button("开启转移") { Task { await act("set") } }
                     .buttonStyle(.borderedProminent).controlSize(.small)
-                    .disabled(busy || number.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(busy || proxy.previewOnly || DJOneHubAPI.reviewSafe || number.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             HStack(spacing: 8) {
                 if status?.saved != nil {
                     Button("关闭转移，恢复原设置", role: .destructive) { Task { await act("clear") } }.controlSize(.small).disabled(busy)
                 }
-                Button("刷新") { Task { await load() } }.controlSize(.small).disabled(busy)
-                if busy { ProgressView().controlSize(.small); Text("正在和运营商通信，约 10–60 秒…").font(.caption).foregroundStyle(.secondary) }
+                if loaded || status != nil {
+                    Button("刷新") { Task { await load() } }.controlSize(.small).disabled(busy || proxy.previewOnly || DJOneHubAPI.reviewSafe)
+                }
+                if busy && status != nil { ProgressView().controlSize(.small); Text("正在和运营商通信，约 10–60 秒…").font(.caption).foregroundStyle(.secondary) }
             }
             Text("国内号码加 +86，例如 +8613800138000。开启前会保存这张卡原有的转移（如语音信箱），关闭时原样恢复。换卡后按新卡分别设置。")
                 .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let message { Text(message).font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
-        .task { await load() }
     }
 
     @ViewBuilder

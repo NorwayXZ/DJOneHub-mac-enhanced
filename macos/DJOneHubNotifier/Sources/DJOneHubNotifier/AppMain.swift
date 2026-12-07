@@ -1,4 +1,6 @@
 import AppKit
+import Combine
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -179,6 +181,20 @@ enum SelfTest {
         precondition(cleanedSample.count >= 2 && PCM.rms16(cleanedSample) > 0.05)
         let shapedPhone = TelephoneVoiceClarityFilter().process(chime)
         precondition(shapedPhone.count == chime.count && PCM.rms16(shapedPhone) > 0.02)
+        // Verify RFC3339Nano date parsing, sequential L10n.f placeholders, and O(1) ContactStore index
+        precondition(RFC3339Date.parse("2026-12-07T06:53:22.123456Z") != nil)
+        precondition(RFC3339Date.parse("2026-12-07T06:53:22Z") != nil)
+        let savedLang = UserDefaults.standard.string(forKey: L10n.languageKey)
+        UserDefaults.standard.set(AppLanguage.zh.rawValue, forKey: L10n.languageKey)
+        precondition(L10n.f("%@ 个 · %@", "3", "1.2 MB") == "3 个 · 1.2 MB")
+        if let savedLang { UserDefaults.standard.set(savedLang, forKey: L10n.languageKey) }
+        else { UserDefaults.standard.removeObject(forKey: L10n.languageKey) }
+        let testContacts = ContactStore()
+        testContacts.contacts = [
+            .init(id: "1", name: "Acme Corp", phones: ["13800138000"], emails: [], photoData: nil)
+        ]
+        precondition(testContacts.contact(for: "+86 138-0013-8000")?.name == "Acme Corp")
+        precondition(testContacts.contact(for: "00138000")?.name == "Acme Corp")
         print("DJOneHubNotifier self-test passed")
     }
 }
@@ -187,7 +203,7 @@ enum SelfTest {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let api: DJOneHubAPI
     private let panel: NotifierPanel
-    private let gpsMapPanel = GPSMapPanel()
+    private var gpsMapPanel: GPSMapPanel?
     private let previewMode: String?
     private let snapshotPath: String?
     private let callCenter: CallCenter
@@ -205,10 +221,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var proxyTimer: Timer?
     private var proxyRefreshing = false
     private var proxyTick = 0
+    private var smsTick = 0
+    private var cellularTick = 0
     private let healthCheck: Bool
     private let reviewSafe: Bool
 
-    private var callTimer: Timer?
     private var smsTimer: Timer?
     private var gpsTimer: Timer?
     private var cellularTimer: Timer?
@@ -225,18 +242,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var seenMessageIDs = Set<String>()
     private var initializedCalls = false
     private var initializedMessages = false
-    private var consecutiveErrors = 0
-    // URLSession may take longer than the timer interval while the module is
-    // handling an AT command. Never let an older response overwrite a newer
-    // incoming-call state and hide the panel.
-    private var callPollInFlight = false
     private var smsPollInFlight = false
     private var wasCallConnected = false
+    private var cancellables = Set<AnyCancellable>()
+    private var offlineRecoveryTask: Task<Void, Never>?
+    private var offlineRecoveryAlerted = false
+
+    private struct StatusIconState: Equatable {
+        let signalLevel: Int?
+        let proxyDotState: Int // 0 = none, 1 = green, 2 = orange
+        let toolTip: String
+    }
+    private var lastStatusIconState: StatusIconState?
+
+    private var isMainWindowVisible: Bool {
+        mainWindow?.isVisible == true && mainWindow?.isMiniaturized != true
+    }
 
     init(arguments: [String]) {
         let baseURL = Self.argumentValue("--base-url", in: arguments)
             .flatMap(URL.init(string:))
             ?? URL(string: "http://127.0.0.1:7575/")!
+        let isReviewSafe = arguments.contains("--review-safe")
+        DJOneHubAPI.sharedBaseURL = baseURL
+        DJOneHubAPI.reviewSafe = isReviewSafe
         api = DJOneHubAPI(baseURL: baseURL)
         proxyCenter = ProxyCenter(api: api)
         bandCenter = BandCenter(api: api)
@@ -245,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         previewMode = Self.argumentValue("--preview", in: arguments)
         snapshotPath = Self.argumentValue("--snapshot", in: arguments)
         healthCheck = arguments.contains("--health-check")
-        reviewSafe = arguments.contains("--review-safe")
+        reviewSafe = isReviewSafe
         callCenter = CallCenter(api: api)
         SystemNotifications.shared = systemNotifications
         contactStore = ContactStore()
@@ -257,64 +286,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         super.init()
     }
 
-    /// 完全退出会 bootout 后端与守护服务；重新打开应用时把缺失的
-    /// LaunchAgent（~/Library/LaunchAgents/<label>.plist）重新引导回来。
-    /// notifier 自身不在此注册，避免手动打开时出现双实例。
-    private func ensureModuleServices() async {
-        let uid = getuid()
-        let agentsDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
-        for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard"] {
-            let plist = agentsDir.appendingPathComponent("\(label).plist")
-            guard FileManager.default.fileExists(atPath: plist.path) else { continue }
-            if Self.serviceIsLoaded(label, uid: uid) { continue }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["bootstrap", "gui/\(uid)", plist.path]
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {
-                // 忽略：轮询到离线时仍会再次尝试
-            }
+    /// Startup check: if ~/Library/Logs/DJOneHub/notifier.log exceeds 10 MiB,
+    /// copy to notifier.log.1 (0600) and truncate notifier.log in-place so
+    /// launchd's open FD stays valid and disk usage stays bounded.
+    nonisolated private static func rotateNotifierLogIfNeeded() {
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/DJOneHub", isDirectory: true)
+        let logURL = logsDir.appendingPathComponent("notifier.log")
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: logURL.path) else { return }
+        _ = Darwin.chmod(logURL.path, 0o600)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 10 * 1024 * 1024 else { return }
+        let backupURL = logsDir.appendingPathComponent("notifier.log.1")
+        let tmpURL = logsDir.appendingPathComponent("notifier.log.1.tmp")
+        try? fm.removeItem(at: tmpURL)
+        if (try? fm.copyItem(at: logURL, to: tmpURL)) != nil {
+            _ = Darwin.chmod(tmpURL.path, 0o600)
+            _ = Darwin.rename(tmpURL.path, backupURL.path)
+        }
+        let fd = Darwin.open(logURL.path, O_WRONLY)
+        if fd >= 0 {
+            _ = Darwin.ftruncate(fd, 0)
+            _ = Darwin.fchmod(fd, 0o600)
+            Darwin.close(fd)
         }
     }
 
-    /// launchctl kickstart -k 强制重启已加载的后台服务，用于休眠唤醒后
-    /// 重新初始化 4G 模块、DHCP 与路由策略，或救活挂死的后端进程。
-    private func restartModuleServices() async {
-        let uid = getuid()
-        for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard"] {
-            guard Self.serviceIsLoaded(label, uid: uid) else { continue }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["kickstart", "-k", "gui/\(uid)/\(label)"]
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {
-                // 忽略：服务不可用时，轮询到离线会再尝试拉起
-            }
-        }
-    }
-
-    private static func serviceIsLoaded(_ label: String, uid: uid_t) -> Bool {
+    nonisolated private static func runLaunchctl(_ arguments: [String]) -> Int32 {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        process.arguments = ["print", "gui/\(uid)/\(label)"]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             process.waitUntilExit()
-            return process.terminationStatus == 0
+            return process.terminationStatus
         } catch {
-            return false
+            return -1
         }
     }
 
+    /// 完全退出会 bootout 后端与守护服务；重新打开应用时把缺失的
+    /// LaunchAgent（~/Library/LaunchAgents/<label>.plist）重新引导回来。
+    /// notifier 自身不在此注册，避免手动打开时出现双实例。
+    /// 返回 true 表示本次新引导了至少一个服务。
+    @discardableResult
+    private func ensureModuleServices() async -> Bool {
+        await Task.detached(priority: .utility) {
+            let uid = getuid()
+            let agentsDir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            var bootstrappedAny = false
+            for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard"] {
+                let plist = agentsDir.appendingPathComponent("\(label).plist")
+                guard FileManager.default.fileExists(atPath: plist.path) else { continue }
+                if Self.serviceIsLoaded(label, uid: uid) { continue }
+                if Self.runLaunchctl(["bootstrap", "gui/\(uid)", plist.path]) == 0 {
+                    bootstrappedAny = true
+                }
+            }
+            return bootstrappedAny
+        }.value
+    }
+
+    /// launchctl kickstart -k 强制重启已加载的后台服务，仅在后端确认无响应时用于救活。
+    private func restartModuleServices() async {
+        await Task.detached(priority: .utility) {
+            let uid = getuid()
+            for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard"] {
+                guard Self.serviceIsLoaded(label, uid: uid) else { continue }
+                _ = Self.runLaunchctl(["kickstart", "-k", "gui/\(uid)/\(label)"])
+            }
+        }.value
+    }
+
+    nonisolated private static func serviceIsLoaded(_ label: String, uid: uid_t) -> Bool {
+        runLaunchctl(["print", "gui/\(uid)/\(label)"]) == 0
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Task.detached(priority: .utility) {
+            Self.rotateNotifierLogIfNeeded()
+        }
         installMainMenu()
+        appSettings.$appearance
+            .sink { [weak self] appearance in
+                self?.applyWindowAppearance(appearance)
+            }
+            .store(in: &cancellables)
         if healthCheck {
             Task { await runHealthCheck() }
             return
@@ -339,21 +400,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !reviewSafe { systemNotifications.start() }
         bandCenter.onFinish = { [weak self] title, body in self?.systemNotifications.postBandResult(title: title, body: body) }
         usageCenter.onAlert = { [weak self] title, body in self?.systemNotifications.postUsageAlert(title: title, body: body) }
-        // The backend answers these in a few milliseconds, so the proxy page
-        // follows the module within a second; band and usage change slowly.
-        proxyTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        // Adaptive background polling: responsive when window is open or an operation is running,
+        // quiet (<30 req/min total) when minimized/hidden in the menu bar.
+        proxyTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.proxyRefreshing else { return }
                 self.proxyRefreshing = true
                 defer { self.proxyRefreshing = false }
                 self.proxyTick += 1
-                if self.proxyTick % 3 == 0 {
+                let visible = self.isMainWindowVisible
+                let proxyActive = visible || self.proxyCenter.reconnecting || self.proxyCenter.activeAction != nil
+                let shouldRefreshProxy = proxyActive || (self.proxyTick % 3 == 0)
+                let bandRunning = self.bandCenter.status?.running == true
+                let shouldRefreshBand = (bandRunning && self.proxyTick % 2 == 0) || (visible && self.proxyTick % 4 == 0)
+                let shouldRefreshUsage = (visible && self.proxyTick % 4 == 0) || (!visible && self.proxyTick % 40 == 0)
+
+                guard shouldRefreshProxy || shouldRefreshBand || shouldRefreshUsage else { return }
+                if shouldRefreshBand && shouldRefreshUsage && shouldRefreshProxy {
                     async let band: Void = self.bandCenter.refresh()
                     async let usage: Void = self.usageCenter.refresh()
-                    await self.proxyCenter.refresh()
+                    await self.proxyCenter.refresh(forceModeCheck: false)
                     _ = await (band, usage)
                 } else {
-                    await self.proxyCenter.refresh()
+                    if shouldRefreshProxy { await self.proxyCenter.refresh(forceModeCheck: false) }
+                    if shouldRefreshBand { await self.bandCenter.refresh() }
+                    if shouldRefreshUsage { await self.usageCenter.refresh() }
                 }
             }
         }
@@ -370,7 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 proxyCenter.select("demo-0")
             }
             if CommandLine.arguments.contains("--review-proxy-active") {
-                let now = ISO8601DateFormatter().string(from: Date())
+                let now = RFC3339Date.format(Date())
                 proxyCenter.status = CellularProxyStatus(
                     history: [
                         ProxyIPVisit(ip: "192.0.2.10", firstSeen: now, lastSeen: now, location: "演示归属地", isp: "演示运营商"),
@@ -380,22 +451,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     running: true, address: "127.0.0.1:10909", interface: "演示接口", publicIP: "192.0.2.10", previousIP: "198.51.100.20", phase: "changed", error: "界面演示：示例 IP，未开启真实代理", connections: 0, uploaded: 0, downloaded: 0)
             }
         } else {
-            Task { await proxyCenter.refresh() }
+            Task {
+                await proxyCenter.refresh(forceModeCheck: true)
+                await usageCenter.refresh()
+            }
         }
         let demoCall = CommandLine.arguments.contains("--show-call")
         if !demoCall && !reviewSafe {
-            callTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                Task { @MainActor in await self?.pollCalls() }
-            }
+            observeCallCenter()
             smsTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-                Task { @MainActor in await self?.pollMessages() }
-            }
-            gpsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-                Task { @MainActor in await self?.pollGPSStatus() }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.smsTick += 1
+                    if self.isMainWindowVisible || self.smsTick % 2 == 0 {
+                        await self.pollMessages()
+                    }
+                }
             }
             cellularTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-                Task { @MainActor in await self?.pollCellularStatus() }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.cellularTick += 1
+                    if self.isMainWindowVisible || self.cellularTick % 2 == 0 {
+                        await self.pollCellularStatus()
+                    }
+                }
             }
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(gpsStatusChangedNotification),
+                name: Notification.Name("DJOneHubGPSChanged"),
+                object: nil
+            )
             NSWorkspace.shared.notificationCenter.addObserver(
                 self,
                 selector: #selector(systemDidWake),
@@ -406,7 +493,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // 重新打开应用时，恢复被「完全退出」停止的后台服务（后端 + WiFi/短信守护）
                 if !reviewSafe { await ensureModuleServices() }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                await pollCalls()
                 await pollMessages()
                 await pollGPSStatus()
                 await pollCellularStatus()
@@ -461,100 +547,171 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        offlineRecoveryTask?.cancel()
+        offlineRecoveryTask = nil
         proxyTimer?.invalidate()
-        callTimer?.invalidate()
         smsTimer?.invalidate()
         gpsTimer?.invalidate()
         cellularTimer?.invalidate()
         stopGPSAnimation()
         cancelGPSSearchTimeout()
         removeGPSStatusItem()
+        ringtoneStore.stopRinging()
+        callCenter.stop()
     }
 
-    private func pollCalls() async {
-        guard !callPollInFlight else {
-            return
+    /// Observe CallCenter instead of running a duplicate 1s /api/calls/status poller.
+    private func observeCallCenter() {
+        callCenter.$activeCall
+            .removeDuplicates()
+            .sink { [weak self] active in
+                self?.handleActiveCallChange(active)
+            }
+            .store(in: &cancellables)
+
+        callCenter.$history
+            .removeDuplicates()
+            .sink { [weak self] history in
+                self?.handleCallHistoryChange(history)
+            }
+            .store(in: &cancellables)
+
+        callCenter.$isOnline
+            .combineLatest(callCenter.$lastError)
+            .sink { [weak self] isOnline, lastError in
+                self?.handleOnlineStateChange(isOnline: isOnline, lastError: lastError)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handleActiveCallChange(_ active: CallRecord?) {
+        if let active,
+           active.direction == "incoming",
+           active.state == "incoming" || active.state == "waiting" {
+            if active.id != lastActiveCallID {
+                showIncoming(active)
+            }
+            lastActiveCallID = active.id
+        } else {
+            if lastActiveCallID != nil {
+                panel.hide()
+            }
+            ringtoneStore.stopRinging()
+            lastActiveCallID = nil
         }
-        callPollInFlight = true
-        defer { callPollInFlight = false }
 
-        do {
-            let status = try await api.callStatus()
-            consecutiveErrors = 0
-            let history = status.history ?? []
-
-            if !initializedCalls {
-                initializedCalls = true
-                seenCallHistoryIDs = Set(history.map(\.id))
-            }
-
-            if let active = status.active,
-               active.direction == "incoming",
-               active.state == "incoming" || active.state == "waiting" {
-                if active.id != lastActiveCallID {
-                    showIncoming(active)
-                }
-                lastActiveCallID = active.id
-            } else {
-                if lastActiveCallID != nil {
-                    panel.hide()
-                }
-                ringtoneStore.stopRinging()
-                lastActiveCallID = nil
-            }
-
-            if let active = status.active {
-                if active.state == "active" || active.state == "held" {
-                    if !wasCallConnected, !(mainWindow?.isVisible ?? false) {
-                        showMainWindow()
-                    }
-                    wasCallConnected = true
-                } else {
-                    wasCallConnected = false
-                }
-            } else {
-                if wasCallConnected, !(mainWindow?.isVisible ?? false) {
+        if let active {
+            if active.state == "active" || active.state == "held" {
+                if !wasCallConnected, !(mainWindow?.isVisible ?? false) {
                     showMainWindow()
                 }
+                wasCallConnected = true
+            } else {
                 wasCallConnected = false
             }
-
-            let newMissed = history.filter { $0.missed && !seenCallHistoryIDs.contains($0.id) }
-            for missed in newMissed {
-                seenCallHistoryIDs.insert(missed.id)
-                systemNotifications.postMissedCall(missed)
+        } else {
+            if wasCallConnected, !(mainWindow?.isVisible ?? false) {
+                showMainWindow()
             }
-            if lastActiveCallID == nil, let missed = newMissed.first { showMissed(missed) }
-            seenCallHistoryIDs.formUnion(history.map(\.id))
-        } catch {
-            consecutiveErrors += 1
-            if consecutiveErrors == 5 {
-                await ensureModuleServices()
-                await restartModuleServices()
-                panel.show(
-                    .error(message: error.localizedDescription),
-                    onReject: {},
-                    onAnswer: {},
-                    onOpen: openDJOneHub
-                )
-            }
+            wasCallConnected = false
         }
     }
 
-    /// 系统从休眠唤醒后，强制重启后台服务并立刻恢复轮询与菜单栏状态，
-    /// 避免 4G 模块/网络在唤醒后无法自动找回。
+    private func handleCallHistoryChange(_ history: [CallRecord]) {
+        guard callCenter.isOnline else { return }
+        if !initializedCalls {
+            initializedCalls = true
+            seenCallHistoryIDs = Set(history.map(\.id))
+            return
+        }
+        let newMissed = history.filter { $0.missed && !seenCallHistoryIDs.contains($0.id) }
+        for missed in newMissed {
+            seenCallHistoryIDs.insert(missed.id)
+            systemNotifications.postMissedCall(missed)
+        }
+        if lastActiveCallID == nil, let missed = newMissed.first {
+            showMissed(missed)
+        }
+        seenCallHistoryIDs.formUnion(history.map(\.id))
+    }
+
+    private func handleOnlineStateChange(isOnline: Bool, lastError: String?) {
+        if isOnline {
+            offlineRecoveryTask?.cancel()
+            offlineRecoveryTask = nil
+            offlineRecoveryAlerted = false
+            return
+        }
+        guard let errorMsg = lastError, !errorMsg.isEmpty,
+              offlineRecoveryTask == nil, !offlineRecoveryAlerted
+        else { return }
+        offlineRecoveryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled, let self, !self.callCenter.isOnline else { return }
+            self.offlineRecoveryAlerted = true
+            let bootstrapped = await self.ensureModuleServices()
+            if bootstrapped {
+                // Give freshly bootstrapped launchd services time to bind instead of kickstarting them immediately.
+                try? await Task.sleep(for: .seconds(3))
+            } else {
+                try? await Task.sleep(for: .seconds(2))
+                if (try? await self.api.callStatus()) == nil {
+                    await self.restartModuleServices()
+                    try? await Task.sleep(for: .seconds(2))
+                }
+            }
+            guard !Task.isCancelled, !self.callCenter.isOnline else { return }
+            self.panel.show(
+                .error(message: self.callCenter.lastError ?? errorMsg),
+                onReject: {},
+                onAnswer: {},
+                onOpen: self.openDJOneHub
+            )
+        }
+    }
+
+    /// 系统从休眠唤醒后先做温和健康检查，仅在重试后仍无法连通后台时才拉起/恢复服务，
+    /// 避免每次唤醒无条件 kickstart -k 杀掉正在自动恢复的后台进程。
     @objc private func systemDidWake(_ notification: Notification) {
         Task { @MainActor in
-            // 等 USB 设备重新枚举、网络栈稳定后再重启服务
+            // 等 USB 设备重新枚举、网络栈稳定后再检查
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            consecutiveErrors = 0
-            await restartModuleServices()
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            await pollCalls()
+            offlineRecoveryAlerted = false
+            var reachable = (try? await api.callStatus()) != nil
+            if !reachable {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                reachable = (try? await api.callStatus()) != nil
+            }
+            if !reachable {
+                let bootstrapped = await ensureModuleServices()
+                if !bootstrapped {
+                    await restartModuleServices()
+                }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            await proxyCenter.refresh(forceModeCheck: true)
             await pollMessages()
             await pollGPSStatus()
             await pollCellularStatus()
         }
+    }
+
+    @objc private func gpsStatusChangedNotification(_ notification: Notification) {
+        Task { @MainActor in
+            await pollGPSStatus()
+        }
+    }
+
+    private func startGPSTimerIfNeeded() {
+        guard gpsTimer == nil else { return }
+        gpsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.pollGPSStatus() }
+        }
+    }
+
+    private func stopGPSTimer() {
+        gpsTimer?.invalidate()
+        gpsTimer = nil
     }
 
     private func pollMessages() async {
@@ -592,15 +749,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func pollGPSStatus() async {
         guard let status = try? await api.gpsStatus() else { return }
         if status.enabled {
+            startGPSTimerIfNeeded()
             let signalLevel = Self.gpsSignalLevel(for: status.lastFix)
+            let mapPanel = gpsMapPanel ?? {
+                let p = GPSMapPanel()
+                gpsMapPanel = p
+                return p
+            }()
             if !gpsWasEnabled {
                 gpsWasEnabled = true
                 gpsSearchTimedOut = false
                 startGPSAnimation()
                 scheduleGPSSearchTimeout()
-                gpsMapPanel.show()
+                mapPanel.show()
             }
-            gpsMapPanel.update(with: status.lastFix)
+            mapPanel.update(with: status.lastFix)
             if let signalLevel {
                 stopGPSAnimation()
                 cancelGPSSearchTimeout()
@@ -612,12 +775,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 startGPSAnimation()
             }
         } else {
+            stopGPSTimer()
             gpsWasEnabled = false
             gpsSearchTimedOut = false
             stopGPSAnimation()
             cancelGPSSearchTimeout()
             removeGPSStatusItem()
-            gpsMapPanel.hide()
+            gpsMapPanel?.hide()
+            gpsMapPanel = nil
         }
     }
 
@@ -643,7 +808,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let name = modem.operatorName, !name.isEmpty { detail += " · " + name }
             if usageCenter.status?.network?.roaming == true { detail += " · 漫游" }
         }
-        let role = (try? await api.isUsingCellularRoute()) == true ? "4G 正在接管网络" : "4G 供蜂窝代理使用"
+        let using4G = online ? ((try? await api.isUsingCellularRoute()) == true) : false
+        let role = using4G ? "4G 正在接管网络" : "4G 供蜂窝代理使用"
         cellularReading = (level, "\(role) · \(detail)")
         renderStatusIcon()
     }
@@ -720,7 +886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func openDJOneHubFromMenuBar() {
-        gpsMapPanel.toggle()
+        gpsMapPanel?.toggle()
     }
 
     private static func isCellularNetwork(_ mode: String?) -> Bool {
@@ -871,9 +1037,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ringtoneStore.startRinging()
         panel.show(
             .incoming(
-                number: NotificationText.displayNumber(call.number) + (call.moduleName.map { " · " + $0 } ?? ""),
+                number: NotificationText.displayNumber(call.number),
                 startedAt: call.startedAt
             ),
+            moduleName: call.moduleName,
             onReject: { [weak self] in
                 Task { @MainActor in
                     await self?.rejectCall()
@@ -897,6 +1064,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 number: NotificationText.displayNumber(call.number),
                 startedAt: call.startedAt
             ),
+            moduleName: call.moduleName,
             onReject: {},
             onAnswer: {},
             onOpen: openDJOneHub
@@ -969,7 +1137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func installStatusMenu() {
-        NotificationCenter.default.addObserver(self, selector: #selector(quitWorkspace), name: Notification.Name("DJOneHubQuitRequested"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(quitWorkspace(_:)), name: Notification.Name("DJOneHubQuitRequested"), object: nil)
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(systemSymbolName: "antenna.radiowaves.left.and.right", accessibilityDescription: "DJOneHub")
         let menu = NSMenu()
@@ -988,7 +1156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("重连并换到新网段…", #selector(reconnectSegment))
         menu.addItem(.separator())
         add("检查软件更新…", #selector(checkUpdates))
-        add("完全退出 DJOneHub…", #selector(quitWorkspace))
+        add("完全退出 DJOneHub…", #selector(quitWorkspace(_:)))
         item.button?.target = self
         item.button?.action = #selector(statusItemClicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -1009,7 +1177,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let running = status?.running == true
         let reconnecting = status?.phase == "reconnecting"
         let awaiting = !running && status?.autoStart == true
-        let proxyColor: NSColor? = running || reconnecting || awaiting ? (running && !reconnecting ? .systemGreen : .systemOrange) : nil
+        let proxyDotState: Int
+        let proxyColor: NSColor?
+        if running && !reconnecting {
+            proxyDotState = 1
+            proxyColor = .systemGreen
+        } else if reconnecting || awaiting {
+            proxyDotState = 2
+            proxyColor = .systemOrange
+        } else {
+            proxyDotState = 0
+            proxyColor = nil
+        }
+        let proxyAddr = (status?.address.isEmpty == false ? status!.address : "127.0.0.1:10909")
+        let state = reconnecting ? "蜂窝网络重连中" : (running ? (proxyCenter.fleetMode ? "\(proxyCenter.runningCount) 个蜂窝代理已开启" : "蜂窝代理已开启 · \(proxyAddr)") : (status == nil ? "蜂窝代理状态未知" : (awaiting ? "蜂窝网络中断，恢复后自动开启代理" : "蜂窝代理已停止")))
+        var tip = "DJOneHub · " + state
+        if let cellularReading { tip += "\n" + cellularReading.detail }
+
+        let iconState = StatusIconState(
+            signalLevel: cellularReading?.signalLevel,
+            proxyDotState: proxyDotState,
+            toolTip: tip
+        )
+        guard iconState != lastStatusIconState else { return }
+        lastStatusIconState = iconState
+
         if let cellularReading {
             appStatusItem?.button?.image = Self.cellularStatusImage(signalLevel: cellularReading.signalLevel, proxyDot: proxyColor)
         } else {
@@ -1023,9 +1215,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 appStatusItem?.button?.image = symbol
             }
         }
-        let state = reconnecting ? "蜂窝网络重连中" : (running ? (proxyCenter.fleetMode ? "\(proxyCenter.runningCount) 个蜂窝代理已开启" : "蜂窝代理已开启 · 127.0.0.1:10909") : (status == nil ? "蜂窝代理状态未知" : (awaiting ? "蜂窝网络中断，恢复后自动开启代理" : "蜂窝代理已停止")))
-        var tip = "DJOneHub · " + state
-        if let cellularReading { tip += "\n" + cellularReading.detail }
         appStatusItem?.button?.toolTip = tip
     }
     private var statusContextMenu: NSMenu?
@@ -1076,16 +1265,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertSecondButtonReturn { performProxyAction("reconnect", confirm: true) }
     }
-    @objc private func quitWorkspace() {
-        let alert = NSAlert()
-        alert.messageText = "停止代理并完全退出？"
-        alert.informativeText = "将停止 DJOneHub 后台服务；关闭窗口则可以保持运行。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "退出")
-        if alert.runModal() != .alertSecondButtonReturn { return }
+    @objc private func quitWorkspace(_ sender: Any? = nil) {
+        let alreadyConfirmed = (sender as? Notification)?.userInfo?["confirmed"] as? Bool == true
+        if !alreadyConfirmed {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "停止代理并完全退出？"
+            alert.informativeText = "将停止 DJOneHub 后台服务；关闭窗口则可以保持运行。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "退出")
+            if alert.runModal() != .alertSecondButtonReturn { return }
+        }
         Task {
-            await proxyCenter.refresh()
+            await proxyCenter.refresh(forceModeCheck: true)
             if proxyCenter.reconnecting {
+                NSApp.activate(ignoringOtherApps: true)
                 let warning = NSAlert()
                 warning.messageText = "请等待蜂窝重连结束后再退出"
                 warning.runModal()
@@ -1094,6 +1288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             do { _ = try await api.proxyAction("stop") }
             catch {
                 if proxyCenter.reconnecting {
+                    NSApp.activate(ignoringOtherApps: true)
                     let warning = NSAlert()
                     warning.messageText = "请等待蜂窝重连结束后再退出"
                     warning.informativeText = "避免无线电在关闭后尚未恢复时退出。"
@@ -1101,13 +1296,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
             }
-            for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard", "com.jamie.djonehub-notifier"] {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-                process.arguments = ["bootout", "gui/\(getuid())/\(label)"]
-                try? process.run()
-            }
+            await Task.detached(priority: .userInitiated) {
+                let uid = getuid()
+                for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard", "com.jamie.djonehub-notifier"] {
+                    _ = Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
+                }
+            }.value
             NSApp.terminate(nil)
+        }
+    }
+
+    private func applyWindowAppearance(_ appearance: AppAppearance) {
+        switch appearance {
+        case .light:
+            mainWindow?.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            mainWindow?.appearance = NSAppearance(named: .darkAqua)
+        case .system:
+            mainWindow?.appearance = nil
         }
     }
 
@@ -1143,9 +1349,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.isReleasedWhenClosed = false
             window.tabbingMode = .disallowed
             mainWindow = window
+            applyWindowAppearance(appSettings.appearance)
         }
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if !reviewSafe {
+            Task {
+                async let p: Void = proxyCenter.refresh(forceModeCheck: false)
+                async let b: Void = bandCenter.refresh()
+                async let u: Void = usageCenter.refresh()
+                _ = await (p, b, u)
+            }
+        }
     }
 
     private func saveMainWindowSnapshot(to url: URL) throws {
@@ -1181,7 +1396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "退出 DJOneHub",
-            action: #selector(quitWorkspace),
+            action: #selector(quitWorkspace(_:)),
             keyEquivalent: "q"
         )
         appMenu.items.last?.target = self
@@ -1190,11 +1405,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
+
+        let windowItem = NSMenuItem()
+        mainMenu.addItem(windowItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = windowMenu
+        NSApp.windowsMenu = windowMenu
 
         NSApp.mainMenu = mainMenu
     }

@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - 频段优化：逐个锁定运营商在大陆使用的频段实测，按 SIM 记住最优结果
 
-struct BandRadio: Decodable {
+struct BandRadio: Decodable, Equatable {
     var band: Int
     var plmn: String
     var rsrp: Int
@@ -11,7 +11,7 @@ struct BandRadio: Decodable {
     var valid: Bool
 }
 
-struct BandResult: Decodable, Identifiable {
+struct BandResult: Decodable, Identifiable, Equatable {
     var band: Int
     var status: String
     var servingBand: Int
@@ -27,7 +27,7 @@ struct BandResult: Decodable, Identifiable {
     }
 }
 
-struct BandCardProfile: Decodable {
+struct BandCardProfile: Decodable, Equatable {
     var band: Int
     var testedAt: String
     var saveData: Bool
@@ -44,7 +44,7 @@ struct BandCardProfile: Decodable {
     }
 }
 
-struct BandOptimizerStatus: Decodable {
+struct BandOptimizerStatus: Decodable, Equatable {
     var running: Bool
     var phase: String
     var note: String
@@ -89,9 +89,12 @@ final class BandCenter: ObservableObject {
     init(api: DJOneHubAPI) { self.api = api }
 
     func refresh() async {
+        guard !DJOneHubAPI.reviewSafe else { return }
         guard let next = try? await api.bandStatus() else { return }
         let wasRunning = status?.running == true
-        status = next
+        if status != next {
+            status = next
+        }
         if wasRunning && !next.running { onFinish?(Self.finishTitle(next), next.note) }
     }
     func act(_ action: String, saveData: Bool? = nil, band: Int? = nil) async {
@@ -250,7 +253,7 @@ struct BandOptimizerPanel: View {
         return profile?.results ?? []
     }
     private var testedWhen: String {
-        guard let t = profile?.testedAt, let d = ISO8601DateFormatter().date(from: t) else { return "" }
+        guard let t = profile?.testedAt, let d = RFC3339Date.parse(t) else { return "" }
         return d.formatted(date: .abbreviated, time: .shortened)
     }
     private var currentLine: String {

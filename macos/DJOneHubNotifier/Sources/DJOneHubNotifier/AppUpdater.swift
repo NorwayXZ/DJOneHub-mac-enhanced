@@ -26,6 +26,15 @@ final class AppUpdater: ObservableObject {
     @Published var busy = false
     @Published var ready = false
     @Published var progress: String = ""
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
     var currentVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev" }
     private var staged: URL?
     private let api: DJOneHubAPI
@@ -42,12 +51,18 @@ final class AppUpdater: ObservableObject {
             var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(Self.repository)/releases?per_page=30")!)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             request.setValue("DJOneHub-Updater", forHTTPHeaderField: "User-Agent")
+            request.cachePolicy = .reloadIgnoringLocalCacheData
             request.timeoutInterval = 20
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await Self.session.data(for: request)
             guard let response = response as? HTTPURLResponse, response.statusCode == 200 else { throw Failure.reason("GitHub 暂不可用或请求受限，请稍后重试。") }
             let releases = try JSONDecoder().decode([UpdateRelease].self, from: data)
-            let candidates = releases.filter { !$0.draft && Self.newer($0.tag_name, than: currentVersion) }
-            release = candidates.first { item in item.assets.contains { $0.name == Self.assetName } }
+            let onPrerelease = currentVersion.contains("-")
+            let candidates = releases.filter {
+                !$0.draft && (!$0.prerelease || onPrerelease) && Self.newer($0.tag_name, than: currentVersion)
+            }
+            let withAsset = candidates.filter { item in item.assets.contains { $0.name == Self.assetName } }
+            // Select the highest semver release rather than API list order.
+            release = withAsset.max { Self.newer($1.tag_name, than: $0.tag_name) }
             if let release {
                 message = "发现 \(release.tag_name)，可下载校验后更新。"
             } else if candidates.isEmpty {
@@ -88,22 +103,39 @@ final class AppUpdater: ObservableObject {
                 throw Failure.reason("发布资产缺少有效的 GitHub SHA-256，或下载来源不正确；拒绝更新。")
             }
             var request = URLRequest(url: asset.browser_download_url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
             request.timeoutInterval = 120
-            let (file, response) = try await URLSession.shared.download(for: request)
-            defer { try? FileManager.default.removeItem(at: file) }
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure.reason("下载失败。") }
-            let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
-            guard bytes.count == asset.size, SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == String(digest.dropFirst(7)).lowercased() else {
-                throw Failure.reason("更新包校验失败，未替换任何程序。")
+            let (file, response) = try await Self.session.download(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                try? FileManager.default.removeItem(at: file)
+                throw Failure.reason("下载失败。")
             }
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent("DJOneHub-update-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let archive = root.appendingPathComponent("update.zip")
-            try bytes.write(to: archive)
-            progress = "正在检查并解压…"
-            // Archive inspection/extraction must not block AppKit's event loop.
+            progress = "正在校验并解压…"
+            let expectedSize = asset.size
+            let expectedSHA256 = String(digest.dropFirst(7)).lowercased()
             let tag = release.tag_name
-            let payload = try await Task.detached(priority: .utility) { try Self.validateArchive(archive, root: root, version: tag) }.value
+            // All file reads, SHA-256 hashing, archive writing, and extraction run off MainActor.
+            let payload = try await Task.detached(priority: .utility) { () throws -> URL in
+                defer { try? FileManager.default.removeItem(at: file) }
+                let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
+                guard Int64(bytes.count) == expectedSize,
+                      SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == expectedSHA256 else {
+                    throw Failure.reason("更新包校验失败，未替换任何程序。")
+                }
+                let root = FileManager.default.temporaryDirectory.appendingPathComponent("DJOneHub-update-\(UUID().uuidString)", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                    let archive = root.appendingPathComponent("update.zip")
+                    try bytes.write(to: archive)
+                    return try Self.validateArchive(archive, root: root, version: tag)
+                } catch {
+                    try? FileManager.default.removeItem(at: root)
+                    throw error
+                }
+            }.value
+            if let oldStaged = staged {
+                try? FileManager.default.removeItem(at: oldStaged.deletingLastPathComponent())
+            }
             staged = payload; ready = true
             message = "已校验 \(release.tag_name)。点击安装将重启 App 和后台，原配置保留。"
         } catch { message = error.localizedDescription }
@@ -147,7 +179,7 @@ final class AppUpdater: ObservableObject {
         return payload
     }
     func install() async {
-        guard ready, let staged, !busy else { return }
+        guard ready, let staged, let release, !busy else { return }
         busy = true
         defer { busy = false }
         do {
@@ -163,70 +195,134 @@ final class AppUpdater: ObservableObject {
             let helper = staged.deletingLastPathComponent().appendingPathComponent("install-update.sh")
             try Self.helper.write(to: helper, atomically: true, encoding: .utf8)
             let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DJOneHub/update.log")
+            let updateLabel = "com.jamie.djonehub-update-\(UUID().uuidString)"
+            let stagedPath = staged.path
+            let helperPath = helper.path
+            let logPath = log.path
+            let pid = "\(ProcessInfo.processInfo.processIdentifier)"
+            let tag = release.tag_name
             // launchctl owns the helper independently: booting out the UI must not kill its installer child.
-            let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["submit", "-l", "com.jamie.djonehub-update-\(UUID().uuidString)", "-o", log.path, "-e", log.path, "--", "/bin/sh", helper.path, staged.path, "\(ProcessInfo.processInfo.processIdentifier)", release!.tag_name]
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { throw Failure.reason("无法启动独立更新助手。") }
+            let exitCode: Int32 = try await Task.detached(priority: .userInitiated) {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                process.arguments = ["submit", "-l", updateLabel, "-o", logPath, "-e", logPath, "--", "/bin/sh", helperPath, stagedPath, pid, tag, updateLabel]
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                try process.run()
+                process.waitUntilExit()
+                return process.terminationStatus
+            }.value
+            guard exitCode == 0 else { throw Failure.reason("无法启动独立更新助手。") }
             NSApp.terminate(nil)
         } catch { message = error.localizedDescription }
     }
     private static let helper = #"""
     #!/bin/sh
     set -eu
-    payload=$1; oldpid=$2; tag=$3
+    payload=$1; oldpid=$2; tag=$3; label=${4:-}
+    staging=$(dirname "$payload")
     dest="$HOME/Library/Application Support/DJOneHub"
     uid=$(id -u)
     backup="$dest/update-backup-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$backup"
-    # Disable KeepAlive before waiting for the current UI to exit.
-    launchctl bootout "gui/$uid/com.jamie.djonehub-notifier" >/dev/null 2>&1 || true
-    n=0
-    while kill -0 "$oldpid" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 20 ] || exit 1; sleep 1; done
-    launchctl bootout "gui/$uid/com.jamie.djonehub-wifi-sms-guard" >/dev/null 2>&1 || true
-    launchctl bootout "gui/$uid/com.jamie.djonehub" >/dev/null 2>&1 || true
+
+    wait_bootout() {
+      svc=$1
+      launchctl bootout "gui/$uid/$svc" >/dev/null 2>&1 || true
+      i=0
+      while launchctl print "gui/$uid/$svc" >/dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -lt 20 ] || break
+        sleep 0.5
+      done
+    }
+
+    bootstrap_retry() {
+      plist=$1
+      [ -f "$plist" ] || return 0
+      i=0
+      while [ "$i" -lt 5 ]; do
+        if launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1; then
+          return 0
+        fi
+        i=$((i + 1))
+        sleep 1
+      done
+      return 1
+    }
+
+    cleanup_staging() {
+      case "$staging" in
+        */DJOneHub-update-*) rm -rf "$staging" ;;
+      esac
+    }
+
     restore() {
+      trap - EXIT
       echo "Update failed; restoring previous files"
-      launchctl bootout "gui/$uid/com.jamie.djonehub" >/dev/null 2>&1 || true
+      rm -rf "$dest/runtime.new" "$dest/notifier/DJOneHubNotifier.app.new"
+      wait_bootout "com.jamie.djonehub"
       if [ -d "$backup/runtime" ]; then rm -rf "$dest/runtime"; mv "$backup/runtime" "$dest/runtime"; fi
       if [ -d "$backup/DJOneHubNotifier.app" ]; then rm -rf "$dest/notifier/DJOneHubNotifier.app"; mv "$backup/DJOneHubNotifier.app" "$dest/notifier/DJOneHubNotifier.app"; fi
-      launchctl bootstrap "gui/$uid" "$HOME/Library/LaunchAgents/com.jamie.djonehub.plist" || true
-      launchctl bootstrap "gui/$uid" "$HOME/Library/LaunchAgents/com.jamie.djonehub-notifier.plist" || true
+      bootstrap_retry "$HOME/Library/LaunchAgents/com.jamie.djonehub.plist" || true
+      bootstrap_retry "$HOME/Library/LaunchAgents/com.jamie.djonehub-notifier.plist" || true
+      bootstrap_retry "$HOME/Library/LaunchAgents/com.jamie.djonehub-wifi-sms-guard.plist" || true
       open "$dest/notifier/DJOneHubNotifier.app" --args --show-window || true
+      cleanup_staging
+      if [ -n "$label" ]; then launchctl remove "$label" >/dev/null 2>&1 || true; fi
     }
+
+    # Register rollback trap BEFORE any bootout so early exit always restores services.
     trap restore EXIT
+
+    # Disable KeepAlive before waiting for the current UI to exit.
+    wait_bootout "com.jamie.djonehub-notifier"
+    n=0
+    while kill -0 "$oldpid" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 20 ] || exit 1; sleep 1; done
+    wait_bootout "com.jamie.djonehub-wifi-sms-guard"
+    wait_bootout "com.jamie.djonehub"
+
+    rm -rf "$dest/runtime.new" "$dest/notifier/DJOneHubNotifier.app.new"
     /usr/bin/ditto "$payload/runtime" "$dest/runtime.new"
     /usr/bin/ditto "$payload/DJOneHubNotifier.app" "$dest/notifier/DJOneHubNotifier.app.new"
     mv "$dest/runtime" "$backup/runtime"
     mv "$dest/notifier/DJOneHubNotifier.app" "$backup/DJOneHubNotifier.app"
     mv "$dest/runtime.new" "$dest/runtime"
     mv "$dest/notifier/DJOneHubNotifier.app.new" "$dest/notifier/DJOneHubNotifier.app"
-    launchctl bootstrap "gui/$uid" "$HOME/Library/LaunchAgents/com.jamie.djonehub.plist"
+
+    bootstrap_retry "$HOME/Library/LaunchAgents/com.jamie.djonehub.plist"
     ok=0
     for n in $(seq 1 30); do
-      if /usr/bin/curl -fsS --max-time 2 http://127.0.0.1:7575/api/platform | /usr/bin/grep -Fq "\"version\":\"${tag#v}\""; then ok=1; break; fi
+      tok=""
+      if [ -r "$dest/api-token" ]; then tok=$(tr -d ' \t\r\n' < "$dest/api-token"); fi
+      if [ -n "$tok" ]; then
+        platform=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | /usr/bin/curl -fsS --max-time 2 -K - http://127.0.0.1:7575/api/platform 2>/dev/null || true)
+      else
+        platform=$(/usr/bin/curl -fsS --max-time 2 http://127.0.0.1:7575/api/platform 2>/dev/null || true)
+      fi
+      if printf '%s' "$platform" | /usr/bin/grep -Fq "\"version\":\"${tag#v}\""; then ok=1; break; fi
       sleep 1
     done
     [ "$ok" = 1 ] || exit 1
-    launchctl bootstrap "gui/$uid" "$HOME/Library/LaunchAgents/com.jamie.djonehub-notifier.plist"
-    if [ -f "$HOME/Library/LaunchAgents/com.jamie.djonehub-wifi-sms-guard.plist" ]; then
-      launchctl bootstrap "gui/$uid" "$HOME/Library/LaunchAgents/com.jamie.djonehub-wifi-sms-guard.plist" || true
-    fi
+
+    bootstrap_retry "$HOME/Library/LaunchAgents/com.jamie.djonehub-notifier.plist"
+    bootstrap_retry "$HOME/Library/LaunchAgents/com.jamie.djonehub-wifi-sms-guard.plist" || true
     open "$dest/notifier/DJOneHubNotifier.app" --args --show-window
     trap - EXIT
+    cleanup_staging
     echo "Update completed; backup retained at $backup"
+    if [ -n "$label" ]; then launchctl remove "$label" >/dev/null 2>&1 || true; fi
     """#
 }
 
 extension DJOneHubAPI {
     func prepareAppUpdate() async throws {
         struct Empty: Encodable {}
-        var request = URLRequest(url: baseURL.appending(path: "api/update/prepare"))
+        var request = makeRequest("api/update/prepare")
         request.httpMethod = "POST"; request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(Empty()); request.timeoutInterval = 8
-        let (_, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AppUpdater.Failure.reason("模块正忙，请等待所有写卡、重连、通话操作结束。") }
+        let (_, http) = try await perform(request)
+        guard http.statusCode == 200 else { throw AppUpdater.Failure.reason("模块正忙，请等待所有写卡、重连、通话操作结束。") }
     }
 }
 

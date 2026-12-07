@@ -227,7 +227,10 @@ struct SystemNotificationSettings: View {
             if let status = notifications.testStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
         }.padding(14)
             .task { await notifications.refreshPermission() }
-            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { _ in
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { notification in
+                guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.processIdentifier == ProcessInfo.processInfo.processIdentifier
+                else { return }
                 Task { await notifications.refreshPermission() }
             }
     }

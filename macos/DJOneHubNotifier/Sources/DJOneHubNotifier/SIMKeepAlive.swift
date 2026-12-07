@@ -49,7 +49,7 @@ extension DJOneHubAPI {
 /// 设置 → SIM 保号：每隔 N 天用这张卡发一条短信，防止长期不用被运营商回收。
 struct SIMKeepAlivePanel: View {
     @EnvironmentObject private var proxy: ProxyCenter
-    private let api = DJOneHubAPI(baseURL: URL(string: "http://127.0.0.1:7575/")!)
+    private var api: DJOneHubAPI { DJOneHubAPI.shared }
     @State private var status: KeepAliveStatus?
     @State private var enabled = false
     @State private var days = 90
@@ -57,6 +57,8 @@ struct SIMKeepAlivePanel: View {
     @State private var text = "保号"
     @State private var busy = false
     @State private var message: (String, Bool)?
+    @State private var confirmRemove: KeepAliveCard?
+    @State private var followTask: Task<Void, Never>?
 
     private var current: KeepAliveCard? { status?.cards.first { $0.current } }
 
@@ -110,7 +112,7 @@ struct SIMKeepAlivePanel: View {
                         Text(short(card.iccid) + (card.plan.phone.map { " · " + $0 } ?? "")).font(.system(size: 11, design: .monospaced))
                         Spacer()
                         Text(lastLine(card)).font(.system(size: 10)).foregroundStyle(overdue(card) ? Color.orange : Color.secondary)
-                        Button("移除") { Task { await remove(card.iccid) } }.controlSize(.mini).disabled(busy)
+                        Button("移除") { confirmRemove = card }.controlSize(.mini).disabled(busy)
                     }
                 }
                 Text("其他卡的保号由插着它的模块执行；插到任一模块上即可。").font(.system(size: 10)).foregroundStyle(.secondary)
@@ -118,7 +120,25 @@ struct SIMKeepAlivePanel: View {
             if let (msg, ok) = message { Text(msg).font(.system(size: 11)).foregroundStyle(ok ? Color.green : Color.orange) }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
-        .task { await load() }
+        .task {
+            guard !proxy.previewOnly, !DJOneHubAPI.reviewSafe else { return }
+            await load()
+        }
+        .onDisappear {
+            followTask?.cancel()
+            followTask = nil
+        }
+        .alert("移除这张卡的保号记录？", isPresented: Binding(get: { confirmRemove != nil }, set: { if !$0 { confirmRemove = nil } })) {
+            Button("取消", role: .cancel) { confirmRemove = nil }
+            Button("移除", role: .destructive) {
+                if let card = confirmRemove {
+                    confirmRemove = nil
+                    Task { await remove(card.iccid) }
+                }
+            }
+        } message: {
+            Text("将删除 \(confirmRemove.map { short($0.iccid) } ?? "") 的保号计划配置，不会影响 SIM 卡本身。")
+        }
     }
 
     private func eSIMRow(_ card: KeepAliveCard) -> some View {
@@ -145,7 +165,7 @@ struct SIMKeepAlivePanel: View {
         return title
     }
     private func short(_ iccid: String) -> String { iccid.count > 6 ? "…" + iccid.suffix(6) : iccid }
-    private func date(_ s: String?) -> Date? { s.flatMap { ISO8601DateFormatter().date(from: $0) } }
+    private func date(_ s: String?) -> Date? { s.flatMap { RFC3339Date.parse($0) } }
     private func overdue(_ card: KeepAliveCard) -> Bool { card.plan.enabled && (date(card.nextDue).map { $0 < Date() } ?? false) }
     private func lastLine(_ card: KeepAliveCard) -> String {
         if let error = card.plan.lastError, !error.isEmpty { return error }
@@ -188,15 +208,26 @@ struct SIMKeepAlivePanel: View {
     }
     private func runProfile(_ iccid: String) async {
         busy = true
-        do { apply(try await api.keepAliveAction("run", iccid: iccid)); message = ("已开始：切换号码 → 发保号短信 → 切回，约 5–10 分钟", true) }
-        catch { message = (error.localizedDescription, false) }
+        do {
+            apply(try await api.keepAliveAction("run", iccid: iccid))
+            message = ("已开始：切换号码 → 发保号短信 → 切回，约 5–10 分钟", true)
+        } catch {
+            message = (error.localizedDescription, false)
+            busy = false
+            return
+        }
         busy = false
-        // Follow the run; the module restarts twice, so reads may fail meanwhile.
-        for _ in 0..<80 {
-            try? await Task.sleep(for: .seconds(10))
-            guard let next = try? await api.keepAliveStatus() else { continue }
-            apply(next)
-            if next.rotating?.isEmpty != false { message = nil; break }
+        followTask?.cancel()
+        followTask = Task {
+            // Follow the run; the module restarts twice, so reads may fail meanwhile.
+            for _ in 0..<80 {
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled else { return }
+                guard let next = try? await api.keepAliveStatus() else { continue }
+                apply(next)
+                if next.rotating?.isEmpty != false { message = nil; break }
+            }
         }
     }
     private func remove(_ iccid: String) async {

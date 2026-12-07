@@ -118,7 +118,7 @@ struct PhoneAppView: View {
         .onReceive(systemNotifications.$destination) { destination in
             switch destination {
             case "messages": tab = .messages
-            case "recents": tab = .recents
+            case "recents", "phone": tab = .recents
             case "settings": tab = .settings
             default: break
             }
@@ -406,56 +406,88 @@ struct DialPadView: View {
             Spacer(minLength: 6)
         }
         .padding(.bottom, 16)
-        .modifier(DialKeyboardMonitor(onKey: handleDialKey))
+        .modifier(DialKeyboardMonitor(
+            isEnabled: { calls.activeCall == nil && !pickingCountry && !aiDialing },
+            onKey: handleDialKey
+        ))
         .sheet(isPresented: $aiDialing) { AIDialSheet(number: dialTarget) }
     }
 
-    private func handleDialKey(_ key: String) {
+    private func handleDialKey(_ key: String) -> Bool {
         switch key {
         case "0"..."9", "*", "#", "+":
             calls.numberInput.append(key)
+            return true
         case "\u{7F}", "\u{08}":
             if !calls.numberInput.isEmpty {
                 calls.numberInput.removeLast()
             }
+            return true
         case "\r", "\n":
+            guard !calls.numberInput.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
             dialNow()
+            return true
         default:
-            break
+            return false
         }
     }
 }
 
-/// 拨号页专用：系统键盘直接输入数字（仅在拨号页可见时生效）
+/// 拨号页专用：系统键盘直接输入数字（仅在拨号页可见、无通话、无弹窗时生效，且不吞掉未处理按键）
 private struct DialKeyboardMonitor: ViewModifier {
-    let onKey: (String) -> Void
-    @State private var monitor: Any?
+    let isEnabled: () -> Bool
+    let onKey: (String) -> Bool
+
+    @MainActor
+    private final class Coordinator: ObservableObject {
+        var isEnabled: () -> Bool = { false }
+        var onKey: (String) -> Bool = { _ in false }
+        var monitor: Any?
+
+        func install() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.isEnabled() else { return event }
+                guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+                    return event
+                }
+                guard let window = event.window,
+                      window == NSApp.keyWindow,
+                      window.attachedSheet == nil,
+                      window.sheets.isEmpty
+                else { return event }
+                if let responder = window.firstResponder, responder is NSTextView {
+                    return event
+                }
+                guard let chars = event.characters, !chars.isEmpty else { return event }
+                var handledAny = false
+                for ch in chars {
+                    if self.onKey(String(ch)) {
+                        handledAny = true
+                    } else {
+                        return event
+                    }
+                }
+                return handledAny ? nil : event
+            }
+        }
+
+        func uninstall() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+    }
+
+    @StateObject private var coordinator = Coordinator()
 
     func body(content: Content) -> some View {
-        content
-            .onAppear {
-                guard monitor == nil else { return }
-                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                    guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
-                        return event
-                    }
-                    guard let window = event.window, window == NSApp.keyWindow else { return event }
-                    if let responder = window.firstResponder, responder is NSTextView {
-                        return event
-                    }
-                    guard let chars = event.charactersIgnoringModifiers else { return event }
-                    for ch in chars {
-                        onKey(String(ch))
-                    }
-                    return nil
-                }
-            }
-            .onDisappear {
-                if let monitor {
-                    NSEvent.removeMonitor(monitor)
-                    self.monitor = nil
-                }
-            }
+        coordinator.isEnabled = isEnabled
+        coordinator.onKey = onKey
+        return content
+            .onAppear { coordinator.install() }
+            .onDisappear { coordinator.uninstall() }
     }
 }
 
@@ -463,6 +495,7 @@ private struct DialKey: View {
     let digit: String
     let letters: String
     let action: () -> Void
+    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
@@ -487,13 +520,116 @@ private struct DialKey: View {
         }
         .buttonStyle(.plain)
         .onHover { inside in
-            NSCursor.pointingHand.push()
-            if !inside { NSCursor.pop() }
+            if inside && !hovering {
+                hovering = true
+                NSCursor.pointingHand.push()
+            } else if !inside && hovering {
+                hovering = false
+                NSCursor.pop()
+            }
+        }
+        .onDisappear {
+            if hovering {
+                hovering = false
+                NSCursor.pop()
+            }
         }
     }
 }
 
+// MARK: - 缓存日期格式化器（避免每次 SwiftUI 渲染重复创建 DateFormatter）
+
+@MainActor
+private enum PhoneDateFormat {
+    static let recentsTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    static let recentsFullEN: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.dateFormat = "M/d HH:mm"
+        return f
+    }()
+    static let recentsFullZH: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 HH:mm"
+        return f
+    }()
+    static let recordingMeta: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+    static let smsWeekdayEN: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.dateFormat = "EEEE"
+        return f
+    }()
+    static let smsWeekdayZH: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "EEEE"
+        return f
+    }()
+    static let smsShortDate: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yy/M/d"
+        return f
+    }()
+    static let smsThreadEN: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.dateFormat = "MMM d, EEE HH:mm"
+        return f
+    }()
+    static let smsThreadZH: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 EEE HH:mm"
+        return f
+    }()
+}
+
 // MARK: - 最近通话
+
+@MainActor
+private final class RecordingPlayer: NSObject, ObservableObject, NSSoundDelegate {
+    @Published var playingID: String?
+    private var sound: NSSound?
+
+    func toggle(_ file: RecordingFile) {
+        if playingID == file.id {
+            stop()
+            return
+        }
+        stop()
+        guard let newSound = NSSound(contentsOf: file.url, byReference: true) else { return }
+        newSound.delegate = self
+        if newSound.play() {
+            sound = newSound
+            playingID = file.id
+        }
+    }
+
+    func stop() {
+        sound?.delegate = nil
+        sound?.stop()
+        sound = nil
+        playingID = nil
+    }
+
+    nonisolated func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.sound === sound else { return }
+            self.sound = nil
+            self.playingID = nil
+        }
+    }
+}
 
 struct RecentsView: View {
     private enum Section: String, CaseIterable, Identifiable {
@@ -508,8 +644,8 @@ struct RecentsView: View {
     @State private var aiRecords: [AICallRecord] = []
     @State private var selectedAIRecordID: String?
     @State private var expanded: Set<String> = []
-    @State private var playingID: String?
-    @State private var sound: NSSound?
+    @StateObject private var player = RecordingPlayer()
+    @State private var recordingsTask: Task<Void, Never>?
 
     private func recordings(for call: CallRecord) -> [RecordingFile] {
         let start = call.startedAt.addingTimeInterval(-90).timeIntervalSince1970
@@ -536,40 +672,39 @@ struct RecentsView: View {
     }
 
     private func refreshRecordings() {
-        let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = base.appendingPathComponent("DJOneHub/recordings", isDirectory: true)
-        let files = (try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-        recordings = files
-            .filter { $0.pathExtension.lowercased() == "wav" }
-            .compactMap { url -> RecordingFile? in
-                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
-                return RecordingFile(
-                    id: url.lastPathComponent,
-                    url: url,
-                    size: Int64(values?.fileSize ?? 0),
-                    date: values?.creationDate ?? .distantPast
-                )
-            }
-            .sorted { $0.date > $1.date }
-    }
-
-    private func togglePlay(_ file: RecordingFile) {
-        if playingID == file.id {
-            sound?.stop()
-            sound = nil
-            playingID = nil
+        guard !DJOneHubAPI.reviewSafe else {
+            recordings = []
             return
         }
-        sound?.stop()
-        let newSound = NSSound(contentsOf: file.url, byReference: true)
-        newSound?.play()
-        sound = newSound
-        playingID = file.id
+        recordingsTask?.cancel()
+        recordingsTask = Task {
+            let loaded = await Task.detached(priority: .utility) { () -> [RecordingFile] in
+                let fm = FileManager.default
+                guard let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                    return []
+                }
+                let dir = base.appendingPathComponent("DJOneHub/recordings", isDirectory: true)
+                let files = (try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                return files
+                    .filter { $0.pathExtension.lowercased() == "wav" }
+                    .compactMap { url -> RecordingFile? in
+                        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
+                        return RecordingFile(
+                            id: url.lastPathComponent,
+                            url: url,
+                            size: Int64(values?.fileSize ?? 0),
+                            date: values?.creationDate ?? .distantPast
+                        )
+                    }
+                    .sorted { $0.date > $1.date }
+            }.value
+            guard !Task.isCancelled else { return }
+            recordings = loaded
+        }
     }
 
     var body: some View {
@@ -656,8 +791,8 @@ struct RecentsView: View {
                                     }
                                     RecentsRecordingsSection(
                                         recordings: recordings(for: call),
-                                        playingID: playingID,
-                                        onPlay: togglePlay
+                                        playingID: player.playingID,
+                                        onPlay: { player.toggle($0) }
                                     )
                                     .modifier(PhoneCard())
                                     .transition(.opacity)
@@ -673,6 +808,11 @@ struct RecentsView: View {
         .onAppear {
             refreshRecordings()
             refreshAIRecords()
+        }
+        .onDisappear {
+            player.stop()
+            recordingsTask?.cancel()
+            recordingsTask = nil
         }
         .onChange(of: calls.history) { _ in
             refreshRecordings()
@@ -779,17 +919,15 @@ private struct RecentsRow: View {
     }
 
     private static func dateText(_ date: Date) -> String {
-        let formatter = DateFormatter()
         let isEN = L10n.effectiveLanguage == .en
-        formatter.locale = Locale(identifier: isEN ? "en_US" : "zh_CN")
+        let time = PhoneDateFormat.recentsTime.string(from: date)
         if Calendar.current.isDateInToday(date) {
-            formatter.dateFormat = isEN ? "HH:mm" : "今天 HH:mm"
+            return isEN ? time : "今天 " + time
         } else if Calendar.current.isDateInYesterday(date) {
-            formatter.dateFormat = isEN ? "HH:mm" : "昨天 HH:mm"
+            return (isEN ? "Yesterday " : "昨天 ") + time
         } else {
-            formatter.dateFormat = isEN ? "M/d HH:mm" : "M月d日 HH:mm"
+            return (isEN ? PhoneDateFormat.recentsFullEN : PhoneDateFormat.recentsFullZH).string(from: date)
         }
-        return formatter.string(from: date)
     }
 }
 
@@ -847,28 +985,37 @@ private struct RecentsRecordingsSection: View {
     }
 
     private func recordingMeta(_ file: RecordingFile) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
         let size: String
         if file.size < 1_048_576 {
             size = "\(file.size / 1024) KB"
         } else {
             size = String(format: "%.1f MB", Double(file.size) / 1_048_576)
         }
-        return "\(formatter.string(from: file.date)) · \(size)"
+        return "\(PhoneDateFormat.recordingMeta.string(from: file.date)) · \(size)"
     }
 }
 
 // MARK: - 短信会话
 
-private struct SentSMS: Identifiable {
+private struct SentSMS: Identifiable, Equatable {
     let phone: String
     let content: String
     let sentAt: Date
     var id: String { "\(phone)\u{0}\(sentAt.timeIntervalSince1970)\u{0}\(content)" }
 }
 
+private func smsThreadKey(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "未知号码" }
+    if trimmed.allSatisfy({ $0.isNumber || "+- ()".contains($0) }) {
+        let normalized = ContactStore.normalized(trimmed)
+        if !normalized.isEmpty { return normalized }
+    }
+    return trimmed
+}
+
 private struct Conversation: Identifiable {
+    let key: String
     let sender: String
     let lastContent: String
     let lastTime: Date
@@ -877,7 +1024,7 @@ private struct Conversation: Identifiable {
     /// The code in the newest message when that message was received.
     var code: String? = nil
     var unread = false
-    var id: String { sender }
+    var id: String { key }
 }
 
 /// Last time each conversation was opened, so new messages show a dot like
@@ -973,57 +1120,85 @@ private struct MessagesView: View {
     @State private var readMarks: [String: Double] = SMSReadMarks.get() ?? [:]
 
     private var conversations: [Conversation] {
-        var latest: [String: (content: String, date: Date)] = [:]
+        var latest: [String: (sender: String, content: String, date: Date)] = [:]
         for message in received {
             let sender = message.sender.isEmpty ? "未知号码" : message.sender
-            if let current = latest[sender] {
+            let key = smsThreadKey(sender)
+            if let current = latest[key] {
                 if message.timestamp > current.date {
-                    latest[sender] = (message.content, message.timestamp)
+                    latest[key] = (sender, message.content, message.timestamp)
                 }
             } else {
-                latest[sender] = (message.content, message.timestamp)
+                latest[key] = (sender, message.content, message.timestamp)
             }
         }
         for message in sent {
             let sender = message.phone.isEmpty ? "未知号码" : message.phone
-            if let current = latest[sender] {
+            let key = smsThreadKey(sender)
+            if let current = latest[key] {
                 if message.sentAt > current.date {
-                    latest[sender] = (message.content, message.sentAt)
+                    latest[key] = (current.sender, message.content, message.sentAt)
                 }
             } else {
-                latest[sender] = (message.content, message.sentAt)
+                latest[key] = (sender, message.content, message.sentAt)
             }
         }
         let marks = readMarks
         return latest
             .map { entry -> Conversation in
-                let newest = latestReceived(from: entry.key)
+                let newest = latestReceived(forKey: entry.key)
                 let isReceivedLast = newest.map { $0.timestamp >= entry.value.date } ?? false
-                var conversation = Conversation(sender: entry.key, lastContent: entry.value.content, lastTime: entry.value.date, module: newest?.moduleName)
+                var conversation = Conversation(
+                    key: entry.key,
+                    sender: entry.value.sender,
+                    lastContent: entry.value.content,
+                    lastTime: entry.value.date,
+                    module: newest?.moduleName
+                )
                 if isReceivedLast, let code = newest?.code, !code.isEmpty { conversation.code = code }
                 if isReceivedLast, let newest {
-                    conversation.unread = newest.timestamp.timeIntervalSince1970 > (marks[entry.key] ?? 0)
+                    let readAt = max(marks[entry.key] ?? 0, marks[entry.value.sender] ?? 0)
+                    conversation.unread = newest.timestamp.timeIntervalSince1970 > readAt
                 }
                 return conversation
             }
             .sorted { $0.lastTime > $1.lastTime }
     }
 
-    private func latestReceived(from sender: String) -> SMSMessage? {
+    private func latestReceived(forKey key: String) -> SMSMessage? {
         received
-            .filter { $0.sender == sender || ($0.sender.isEmpty && sender == "未知号码") }
+            .filter { smsThreadKey($0.sender) == key }
             .max { $0.timestamp < $1.timestamp }
     }
 
     private func threadItems(for sender: String) -> [ThreadItem] {
+        let key = smsThreadKey(sender)
         var items: [ThreadItem] = []
         items += received
-            .filter { $0.sender == sender || ($0.sender.isEmpty && sender == "未知号码") }
+            .filter { smsThreadKey($0.sender) == key }
             .map { .received($0) }
         items += sent
-            .filter { $0.phone == sender }
+            .filter { smsThreadKey($0.phone) == key }
             .map { .sent($0) }
         return items.sorted { $0.date < $1.date }
+    }
+
+    private var autoCleanupBinding: Binding<Bool> {
+        Binding(
+            get: { autoCleanupME },
+            set: { enabled in
+                let previous = autoCleanupME
+                autoCleanupME = enabled
+                Task {
+                    do {
+                        try await calls.apiClient.setSMSAutoCleanup(enabled)
+                    } catch {
+                        autoCleanupME = previous
+                        self.error = error.localizedDescription
+                    }
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -1086,13 +1261,10 @@ private struct MessagesView: View {
 
             Divider()
 
-            Toggle(L10n.t("读取后自动清理模块短信"), isOn: $autoCleanupME)
+            Toggle(L10n.t("读取后自动清理模块短信"), isOn: autoCleanupBinding)
                 .font(.caption)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .onChange(of: autoCleanupME) { enabled in
-                    Task { try? await calls.apiClient.setSMSAutoCleanup(enabled) }
-                }
 
             Divider()
 
@@ -1143,7 +1315,7 @@ private struct MessagesView: View {
             }
         }
         .task {
-            await load()
+            guard !DJOneHubAPI.reviewSafe else { return }
             if let identity = try? await calls.apiClient.simIdentity() { ownNumber = identity.phoneNumber }
             if let status = try? await calls.apiClient.smsStatus() { autoCleanupME = status.autoCleanupME }
             var round = 0
@@ -1202,7 +1374,7 @@ private struct MessagesView: View {
 
     private func open(_ sender: String) {
         selected = sender
-        SMSReadMarks.mark(sender)
+        SMSReadMarks.mark(smsThreadKey(sender))
         readMarks = SMSReadMarks.get() ?? [:]
     }
 
@@ -1210,16 +1382,27 @@ private struct MessagesView: View {
         loading = true
         defer { loading = false }
         do {
-            received = try await calls.apiClient.messages()
-            if let fetched = try? await calls.apiClient.sentMessages() {
-                sent = fetched.map { SentSMS(phone: $0.phone, content: $0.content, sentAt: $0.sentAt) }
+            let nextReceived = try await calls.apiClient.messages()
+            if received != nextReceived {
+                received = nextReceived
             }
-            // First run: what is already here counts as read.
-            if SMSReadMarks.get() == nil || readMarks.isEmpty {
-                SMSReadMarks.markAll(Array(Set(received.map(\.sender))))
+            if let fetched = try? await calls.apiClient.sentMessages() {
+                let nextSent = fetched.map { SentSMS(phone: $0.phone, content: $0.content, sentAt: $0.sentAt) }
+                if sent != nextSent {
+                    sent = nextSent
+                }
+            }
+            // First run only: mark whatever was already in the inbox as read.
+            // Do NOT re-run when marks is an empty dict (e.g. initially empty inbox),
+            // otherwise the very first incoming SMS would be marked read immediately.
+            if SMSReadMarks.get() == nil {
+                SMSReadMarks.markAll(Array(Set(received.map { smsThreadKey($0.sender) })))
                 readMarks = SMSReadMarks.get() ?? [:]
             }
-            if let selected { SMSReadMarks.mark(selected); readMarks = SMSReadMarks.get() ?? [:] }
+            if let selected {
+                SMSReadMarks.mark(smsThreadKey(selected))
+                readMarks = SMSReadMarks.get() ?? [:]
+            }
             self.error = nil
         } catch {
             self.error = error.localizedDescription
@@ -1238,17 +1421,20 @@ private struct MessagesView: View {
         }
     }
 
-    private func send(to sender: String, content: String) {
+    private func send(to sender: String, content: String) async -> Bool {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        Task {
-            do {
-                _ = try await calls.apiClient.sendSMS(to: sender, message: trimmed, module: latestReceived(from: sender)?.moduleID)
-                sent.append(SentSMS(phone: sender, content: trimmed, sentAt: Date()))
-                Toast.shared.show(L10n.t("短信已发送"), .success)
-            } catch {
-                self.error = error.localizedDescription
-            }
+        guard !trimmed.isEmpty else { return false }
+        do {
+            let module = latestReceived(forKey: smsThreadKey(sender))?.moduleID
+            _ = try await calls.apiClient.sendSMS(to: sender, message: trimmed, module: module)
+            sent.append(SentSMS(phone: sender, content: trimmed, sentAt: Date()))
+            self.error = nil
+            Toast.shared.show(L10n.t("短信已发送"), .success)
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            Toast.shared.show(error.localizedDescription, .failure)
+            return false
         }
     }
 }
@@ -1780,8 +1966,9 @@ private struct ThreadView: View {
     let sender: String
     let items: [ThreadItem]
     let onBack: () -> Void
-    let onSend: (String, String) -> Void
+    let onSend: (String, String) async -> Bool
     @State private var draft = ""
+    @State private var sending = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1855,12 +2042,12 @@ private struct ThreadView: View {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 28))
                         .foregroundStyle(
-                            draft.trimmingCharacters(in: .whitespaces).isEmpty
+                            draft.trimmingCharacters(in: .whitespaces).isEmpty || sending
                                 ? Color.secondary.opacity(0.5) : Color.smsGreen
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || sending)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -1870,9 +2057,15 @@ private struct ThreadView: View {
 
     private func send() {
         let content = draft
-        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        draft = ""
-        onSend(sender, content)
+        guard !sending, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        sending = true
+        Task {
+            let ok = await onSend(sender, content)
+            if ok {
+                draft = ""
+            }
+            sending = false
+        }
     }
 }
 
@@ -1964,33 +2157,28 @@ private struct MessageBubble: View {
 }
 
 /// List time like a phone: time today, 昨天, weekday this week, else date.
+@MainActor
 private func smsListTime(_ date: Date) -> String {
     let calendar = Calendar.current
     if calendar.isDateInToday(date) || calendar.isDateInYesterday(date) {
         return smsThreadTime(date)
     }
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: L10n.effectiveLanguage == .en ? "en_US" : "zh_CN")
     if let days = calendar.dateComponents([.day], from: date, to: Date()).day, days < 7 {
-        formatter.dateFormat = "EEEE"
-    } else {
-        formatter.dateFormat = "yy/M/d"
+        let f = L10n.effectiveLanguage == .en ? PhoneDateFormat.smsWeekdayEN : PhoneDateFormat.smsWeekdayZH
+        return f.string(from: date)
     }
-    return formatter.string(from: date)
+    return PhoneDateFormat.smsShortDate.string(from: date)
 }
 
 /// Thread separator time: "今天 15:59", "昨天 14:05", "11月25日 周二 09:07".
+@MainActor
 private func smsThreadTime(_ date: Date) -> String {
     let calendar = Calendar.current
     let isEN = L10n.effectiveLanguage == .en
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: isEN ? "en_US" : "zh_CN")
-    formatter.dateFormat = "HH:mm"
-    let time = formatter.string(from: date)
+    let time = PhoneDateFormat.recentsTime.string(from: date)
     if calendar.isDateInToday(date) { return (isEN ? "Today " : "今天 ") + time }
     if calendar.isDateInYesterday(date) { return (isEN ? "Yesterday " : "昨天 ") + time }
-    formatter.dateFormat = isEN ? "MMM d, EEE HH:mm" : "M月d日 EEE HH:mm"
-    return formatter.string(from: date)
+    return (isEN ? PhoneDateFormat.smsThreadEN : PhoneDateFormat.smsThreadZH).string(from: date)
 }
 
 // MARK: - 通讯录
@@ -2018,14 +2206,14 @@ private struct ContactSearchField: View {
     }
 }
 
-/// 联系人头像：有照片显示照片，否则显示首字母圆形占位
+/// 联系人头像：有照片显示照片（使用缓存避免反复解码），否则显示首字母圆形占位
 struct ContactAvatarView: View {
     let photoData: Data?
     let name: String
     var size: CGFloat = 36
 
     var body: some View {
-        if let photoData, let image = NSImage(data: photoData) {
+        if let image = ContactAvatarCache.image(for: photoData) {
             Image(nsImage: image)
                 .resizable()
                 .scaledToFill()
@@ -2429,7 +2617,11 @@ private struct SettingsView: View {
     }
 
     private func quitAllServices() {
-        NotificationCenter.default.post(name: Notification.Name("DJOneHubQuitRequested"), object: nil)
+        NotificationCenter.default.post(
+            name: Notification.Name("DJOneHubQuitRequested"),
+            object: nil,
+            userInfo: ["confirmed": true]
+        )
     }
 }
 
@@ -2438,7 +2630,8 @@ private struct ModuleSetupCard: View {
     @State private var isLoading = false
     @State private var showConfirm = false
     @State private var errorText: String?
-    private let api = DJOneHubAPI(baseURL: URL(string: "http://127.0.0.1:7575/")!)
+    @State private var activeTask: Task<Void, Never>?
+    private var api: DJOneHubAPI { DJOneHubAPI.shared }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2491,7 +2684,14 @@ private struct ModuleSetupCard: View {
         }
         .padding(12)
         .modifier(PhoneCard())
-        .task { refresh() }
+        .task {
+            guard !DJOneHubAPI.reviewSafe else { return }
+            refresh()
+        }
+        .onDisappear {
+            activeTask?.cancel()
+            activeTask = nil
+        }
         .alert("启用通话支持？", isPresented: $showConfirm) {
             Button("启用", role: .destructive) { initialize() }
             Button("取消", role: .cancel) {}
@@ -2527,18 +2727,21 @@ private struct ModuleSetupCard: View {
         guard !isLoading else { return }
         isLoading = true
         errorText = nil
-        Task {
+        activeTask?.cancel()
+        activeTask = Task {
             do {
                 let next = try await api.moduleSetupStatus()
-                await MainActor.run {
-                    status = next
-                    isLoading = next.state == "reconnecting"
-                }
-                if next.state == "reconnecting" {
+                guard !Task.isCancelled else { isLoading = false; return }
+                let pending = isModuleSetupPending(next.state)
+                status = next
+                isLoading = pending
+                if pending {
                     await waitForModuleSetupCompletion()
                 }
             } catch {
-                await MainActor.run { errorText = error.localizedDescription; isLoading = false }
+                guard !Task.isCancelled else { isLoading = false; return }
+                errorText = error.localizedDescription
+                isLoading = false
             }
         }
     }
@@ -2546,24 +2749,26 @@ private struct ModuleSetupCard: View {
     private func initialize() {
         isLoading = true
         errorText = nil
-        Task {
+        activeTask?.cancel()
+        activeTask = Task {
             do {
                 let next = try await api.initializeModule()
-                await MainActor.run { status = next }
+                guard !Task.isCancelled else { isLoading = false; return }
+                status = next
             } catch {
+                guard !Task.isCancelled else { isLoading = false; return }
                 // A module reboot can close the local request while the
                 // accepted setup continues. Inspect its state before calling
                 // that a failure, so the UI never encourages a duplicate
                 // initialization write.
                 let recovered = try? await api.moduleSetupStatus()
+                guard !Task.isCancelled else { isLoading = false; return }
                 if let recovered, isModuleSetupPending(recovered.state) {
-                    await MainActor.run { status = recovered }
+                    status = recovered
                 } else {
-                    await MainActor.run {
-                        status = recovered
-                        errorText = error.localizedDescription
-                        isLoading = false
-                    }
+                    status = recovered
+                    errorText = error.localizedDescription
+                    isLoading = false
                     return
                 }
             }
@@ -2576,18 +2781,20 @@ private struct ModuleSetupCard: View {
         // interval keep the action disabled and render the server state rather
         // than a client-side timeout.
         for _ in 0..<50 {
+            guard !Task.isCancelled else { isLoading = false; return }
             try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { isLoading = false; return }
             guard let next = try? await api.moduleSetupStatus() else { continue }
-            await MainActor.run { status = next }
+            guard !Task.isCancelled else { isLoading = false; return }
+            status = next
             if !isModuleSetupPending(next.state) {
-                await MainActor.run { isLoading = false }
+                isLoading = false
                 return
             }
         }
-        await MainActor.run {
-            isLoading = false
-            errorText = "模块仍在重新连接，请点击刷新查看状态。"
-        }
+        guard !Task.isCancelled else { isLoading = false; return }
+        isLoading = false
+        errorText = "模块仍在重新连接，请点击刷新查看状态。"
     }
 
     private func isModuleSetupPending(_ state: String) -> Bool {
@@ -2600,7 +2807,8 @@ private struct VoiceRuntimeCard: View {
     @State private var isLoading = false
     @State private var showConfirm = false
     @State private var errorText: String?
-    private let api = DJOneHubAPI(baseURL: URL(string: "http://127.0.0.1:7575/")!)
+    @State private var activeTask: Task<Void, Never>?
+    private var api: DJOneHubAPI { DJOneHubAPI.shared }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2642,7 +2850,14 @@ private struct VoiceRuntimeCard: View {
         }
         .padding(12)
         .modifier(PhoneCard())
-        .task { refresh() }
+        .task {
+            guard !DJOneHubAPI.reviewSafe else { return }
+            refresh()
+        }
+        .onDisappear {
+            activeTask?.cancel()
+            activeTask = nil
+        }
         .alert("下载并启用语音运行时？", isPresented: $showConfirm) {
             Button("确认并启用", role: .destructive) { provision() }
             Button("取消", role: .cancel) {}
@@ -2655,12 +2870,17 @@ private struct VoiceRuntimeCard: View {
         guard !isLoading else { return }
         isLoading = true
         errorText = nil
-        Task {
+        activeTask?.cancel()
+        activeTask = Task {
             do {
                 let next = try await api.voiceRuntimeStatus()
-                await MainActor.run { status = next; isLoading = false }
+                guard !Task.isCancelled else { isLoading = false; return }
+                status = next
+                isLoading = false
             } catch {
-                await MainActor.run { errorText = error.localizedDescription; isLoading = false }
+                guard !Task.isCancelled else { isLoading = false; return }
+                errorText = error.localizedDescription
+                isLoading = false
             }
         }
     }
@@ -2668,18 +2888,23 @@ private struct VoiceRuntimeCard: View {
     private func provision() {
         isLoading = true
         errorText = nil
-        Task {
+        activeTask?.cancel()
+        activeTask = Task {
             do {
                 let next = try await api.provisionVoiceRuntime()
-                await MainActor.run { status = next; isLoading = false }
+                guard !Task.isCancelled else { isLoading = false; return }
+                status = next
+                isLoading = false
             } catch {
+                guard !Task.isCancelled else { isLoading = false; return }
                 let message: String
                 if (error as? URLError)?.code == .timedOut {
                     message = "语音运行时下载超过 3 分钟未完成，请检查网络后重试。"
                 } else {
                     message = error.localizedDescription
                 }
-                await MainActor.run { errorText = message; isLoading = false }
+                errorText = message
+                isLoading = false
             }
         }
     }
@@ -2788,156 +3013,13 @@ private struct RingtoneRow: View {
     }
 }
 
-// MARK: - 通话录音（设置页）
+// MARK: - 通话录音数据模型
 
-private struct RecordingFile: Identifiable {
+private struct RecordingFile: Identifiable, Sendable {
     let id: String
     let url: URL
     let size: Int64
     let date: Date
-}
-
-private struct RecordingSection: View {
-    @State private var recordings: [RecordingFile] = []
-    @State private var playingID: String?
-    @State private var sound: NSSound?
-
-    private static var directory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("DJOneHub/recordings", isDirectory: true)
-    }
-
-    private var totalSize: String {
-        let bytes = recordings.reduce(Int64(0)) { $0 + $1.size }
-        if bytes < 1_048_576 { return "\(bytes / 1024) KB" }
-        return String(format: "%.1f MB", Double(bytes) / 1_048_576)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(L10n.t("通话录音"))
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(L10n.f("%@ 个 · %@", String(recordings.count), totalSize))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if recordings.isEmpty {
-                Text(L10n.t("暂无录音。通话中点击「录音」按钮开始。"))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(recordings) { file in
-                    HStack(spacing: 8) {
-                        Button {
-                            togglePlay(file)
-                        } label: {
-                            Image(systemName: playingID == file.id ? "stop.fill" : "play.fill")
-                                .font(.caption.weight(.semibold))
-                                .frame(width: 22)
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.plain)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(file.url.deletingPathExtension().lastPathComponent)
-                                .font(.footnote)
-                                .lineLimit(1)
-                            Text(RecordingSection.fileMeta(file))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([file.url])
-                        } label: {
-                            Image(systemName: "folder")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.t("在 Finder 中显示"))
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-            HStack(spacing: 8) {
-                Button {
-                    refresh()
-                } label: {
-                    Label(L10n.t("刷新"), systemImage: "arrow.clockwise")
-                        .font(.footnote.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                Button {
-                    let dir = Self.directory
-                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(dir)
-                } label: {
-                    Label(L10n.t("打开录音文件夹"), systemImage: "folder")
-                        .font(.footnote.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
-        .onAppear(perform: refresh)
-    }
-
-    private func refresh() {
-        if CommandLine.arguments.contains("--review-safe") {
-            recordings = []
-            return
-        }
-        let fm = FileManager.default
-        let dir = Self.directory
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let files = (try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-        recordings = files
-            .filter { $0.pathExtension.lowercased() == "wav" }
-            .compactMap { url -> RecordingFile? in
-                let values = try? url.resourceValues(forKeys: [.fileSizeKey, .creationDateKey])
-                return RecordingFile(
-                    id: url.lastPathComponent,
-                    url: url,
-                    size: Int64(values?.fileSize ?? 0),
-                    date: values?.creationDate ?? .distantPast
-                )
-            }
-            .sorted { $0.date > $1.date }
-    }
-
-    private func togglePlay(_ file: RecordingFile) {
-        if playingID == file.id {
-            sound?.stop()
-            sound = nil
-            playingID = nil
-            return
-        }
-        sound?.stop()
-        let newSound = NSSound(contentsOf: file.url, byReference: true)
-        newSound?.play()
-        sound = newSound
-        playingID = file.id
-    }
-
-    private static func fileMeta(_ file: RecordingFile) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        let size: String
-        if file.size < 1_048_576 {
-            size = "\(file.size / 1024) KB"
-        } else {
-            size = String(format: "%.1f MB", Double(file.size) / 1_048_576)
-        }
-        return "\(formatter.string(from: file.date)) · \(size)"
-    }
 }
 
 // MARK: - 通话界面

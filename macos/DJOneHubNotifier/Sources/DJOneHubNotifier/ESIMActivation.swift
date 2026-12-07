@@ -50,6 +50,12 @@ struct ESIMDownloadSheet: View {
     @State private var note: (String, Bool)?
     @State private var downloading = false
     @State private var started: Date?
+    @State private var confirmCloseDuringDownload = false
+    @State private var dismissTracker = DismissTracker()
+
+    private final class DismissTracker {
+        var dismissed = false
+    }
 
     private var canSubmit: Bool {
         !downloading && !smdp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -86,7 +92,13 @@ struct ESIMDownloadSheet: View {
             }
             HStack(spacing: 10) {
                 Spacer()
-                Button(downloading ? L10n.t("关闭") : L10n.t("取消")) { dismiss() }
+                Button(downloading ? L10n.t("关闭") : L10n.t("取消")) {
+                    if downloading {
+                        confirmCloseDuringDownload = true
+                    } else {
+                        dismiss()
+                    }
+                }
                     .keyboardShortcut(.cancelAction)
                 Button { Task { await download() } } label: {
                     Text(L10n.t("开始下载")).frame(minWidth: 70)
@@ -97,6 +109,16 @@ struct ESIMDownloadSheet: View {
         .frame(width: 380)
         .padding(20)
         .onAppear { readPasteboard(quiet: true) }
+        .alert("eSIM 正在下载并写入", isPresented: $confirmCloseDuringDownload) {
+            Button("继续等待", role: .cancel) {}
+            Button("后台继续并关闭") {
+                dismissTracker.dismissed = true
+                Toast.shared.show("eSIM 仍在后台下载写入，请勿拔出模块…", .progress)
+                dismiss()
+            }
+        } message: {
+            Text("关闭此窗口不会中止后台写卡。写入期间请勿拔出模块，完成后会在界面底部提示结果。")
+        }
     }
 
     private var dropZone: some View {
@@ -120,7 +142,7 @@ struct ESIMDownloadSheet: View {
         smdp = code.smdp
         matchingID = code.matchingID
         needsConfirmation = code.needsConfirmationCode
-        note = (L10n.t("已从\(source)识别：") + code.smdp + (code.needsConfirmationCode ? L10n.t("（还需要填确认码）") : ""), true)
+        note = (L10n.f("已从 %@ 识别：", source) + code.smdp + (code.needsConfirmationCode ? L10n.t("（还需要填确认码）") : ""), true)
     }
 
     private func use(image: NSImage?, source: String) {
@@ -173,15 +195,27 @@ struct ESIMDownloadSheet: View {
         downloading = true
         started = Date()
         note = nil
+        let tracker = dismissTracker
+        tracker.dismissed = false
         defer { downloading = false }
         let trim = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines) }
         do {
             let result = try await onDownload(trim(smdp), trim(matchingID), trim(confirmationCode), trim(imei), trim(aid))
-            note = ("✅ " + result, true)
-            try? await Task.sleep(for: .seconds(2))
-            dismiss()
+            if tracker.dismissed {
+                Toast.shared.show("✅ " + result, .success)
+            } else {
+                note = ("✅ " + result, true)
+                try? await Task.sleep(for: .seconds(2))
+                if !tracker.dismissed {
+                    dismiss()
+                }
+            }
         } catch {
-            note = (error.localizedDescription, false)
+            if tracker.dismissed {
+                Toast.shared.show("eSIM 下载失败：" + error.localizedDescription, .failure)
+            } else {
+                note = (error.localizedDescription, false)
+            }
         }
     }
 }

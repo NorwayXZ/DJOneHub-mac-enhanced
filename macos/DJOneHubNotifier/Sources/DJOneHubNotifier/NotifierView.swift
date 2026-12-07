@@ -3,6 +3,7 @@ import SwiftUI
 struct NotifierView: View {
     @EnvironmentObject private var contacts: ContactStore
     let content: PanelContent
+    var moduleName: String? = nil
     let onReject: () -> Void
     let onAnswer: () -> Void
     let onOpen: () -> Void
@@ -27,10 +28,13 @@ struct NotifierView: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(.ultraThinMaterial)
         )
-        .background(
+        .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .strokeBorder(.white.opacity(0.24), lineWidth: 0.8)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: .black.opacity(0.20), radius: 10, y: 4)
+        .padding(12)
         .background(
             GeometryReader { geo in
                 Color.clear
@@ -40,15 +44,13 @@ struct NotifierView: View {
                     }
             }
         )
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: .black.opacity(0.22), radius: 20, y: 8)
     }
 
     private func incomingView(number: String, startedAt: Date) -> some View {
         let contact = contacts.contact(for: number)
         let displayName = contact?.name
         let title = displayName ?? number
-        let avatar = contact?.photoData.flatMap(NSImage.init(data:))
+        let avatar = ContactAvatarCache.image(for: contact?.photoData)
         return VStack(spacing: 8) {
             infoBlock(title: title, number: number, startedAt: startedAt, avatar: avatar)
                 .contentShape(Rectangle())
@@ -82,6 +84,7 @@ struct NotifierView: View {
         startedAt: Date,
         avatar: NSImage?
     ) -> some View {
+        let header = (moduleName.map { !$0.isEmpty ? "DJOneHub 来电 · \($0)" : "DJOneHub 来电" }) ?? "DJOneHub 来电"
         VStack(spacing: 3) {
             // 仅当通讯录里有照片时显示头像；号码居中展示
             if let avatar {
@@ -91,7 +94,7 @@ struct NotifierView: View {
                     .frame(width: 40, height: 40)
                     .clipShape(Circle())
             }
-            Text("DJOneHub 来电")
+            Text(header)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             Text(title)
@@ -171,15 +174,16 @@ struct NotifierView: View {
     }
 
     private func missedView(number: String, startedAt: Date) -> some View {
-        Button(action: onOpen) {
+        let title = (moduleName.map { !$0.isEmpty ? "未接来电 · \($0)" : "未接来电" }) ?? "未接来电"
+        return Button(action: onOpen) {
             HStack(spacing: 10) {
                 Image(systemName: "phone.down.circle.fill")
                     .font(.system(size: 24))
                     .foregroundStyle(.red)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("未接来电")
+                    Text(title)
                         .font(.system(size: 12, weight: .semibold))
-                    Text(number)
+                    Text(contacts.displayName(for: number))
                         .font(.caption)
                     Text(startedAt, style: .time)
                         .font(.caption2)

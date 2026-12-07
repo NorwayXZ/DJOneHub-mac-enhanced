@@ -64,7 +64,7 @@ struct UsageCard: Decodable, Identifiable, Hashable {
     }
 }
 
-struct UsageNetwork: Decodable {
+struct UsageNetwork: Decodable, Equatable {
     var registered: Bool
     var roaming: Bool
     var homePLMN: String
@@ -84,7 +84,7 @@ struct UsageNetwork: Decodable {
     }
 }
 
-struct UsageStatus: Decodable {
+struct UsageStatus: Decodable, Equatable {
     var currentICCID: String
     var blocked: Bool
     var blockedNote: String
@@ -126,8 +126,11 @@ final class UsageCenter: ObservableObject {
     init(api: DJOneHubAPI) { self.api = api }
 
     func refresh() async {
+        guard !DJOneHubAPI.reviewSafe else { return }
         guard let next = try? await api.usageStatus() else { return }
-        status = next
+        if status != next {
+            status = next
+        }
         checkAlerts(next)
     }
     func savePlan(_ card: UsageCard, name: String, cycleDay: Int, quotaMB: Int64, autoStop: Bool) async {
@@ -158,15 +161,22 @@ final class UsageCenter: ObservableObject {
 }
 
 enum UsageFormat {
+    private static let lock = NSLock()
+    private static let ymdFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
     static func bytes(_ b: Int64) -> String {
         if b >= 1 << 30 { return String(format: "%.2f GB", Double(b) / 1_073_741_824) }
         if b >= 1 << 20 { return String(format: "%.1f MB", Double(b) / 1_048_576) }
         return "\(b / 1024) KB"
     }
     static func date(_ s: String) -> Date? {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: s)
+        lock.lock()
+        defer { lock.unlock() }
+        return ymdFormatter.date(from: s)
     }
     static func day(_ s: String) -> String { date(s)?.formatted(.dateTime.month().day()) ?? s }
     static func daysLeft(_ end: String) -> Int {
@@ -234,9 +244,16 @@ struct UsagePanel: View {
             TextField("本期已用（MB）", text: $calibrateText)
             Button("取消", role: .cancel) {}
             Button("校准") {
-                if let card = calibrating, let mb = Double(calibrateText.trimmingCharacters(in: .whitespaces)) {
-                    Task { await center.calibrate(card, usedMB: mb) }
+                let trimmed = calibrateText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let card = calibrating,
+                      let mb = Double(trimmed),
+                      mb.isFinite, mb >= 0, mb <= 100_000_000
+                else {
+                    center.error = "请输入有效的非负流量数值（MB）"
+                    Toast.shared.show("请输入有效的非负流量数值（MB）", .failure)
+                    return
                 }
+                Task { await center.calibrate(card, usedMB: mb) }
             }
         } message: {
             Text("填入运营商 App 或短信显示的本期已用流量（MB，1 GB = 1024 MB）。之后的用量在此基础上继续累计。")
@@ -282,7 +299,7 @@ struct UsagePanel: View {
         var parts = ["每月 \(card.plan.cycleDay) 日重置"]
         parts.append(card.plan.quotaMB > 0 ? "套餐 \(UsageFormat.bytes(card.quotaBytes))" : "未设置套餐流量")
         if card.plan.quotaMB > 0 { parts.append(card.plan.autoStop ? "用完自动暂停代理" : "用完只提醒") }
-        if let first = ISO8601DateFormatter().date(from: card.firstSeen) {
+        if let first = RFC3339Date.parse(card.firstSeen) {
             parts.append("自 \(first.formatted(.dateTime.year().month().day())) 起统计")
         }
         return parts.joined(separator: " · ")
@@ -297,6 +314,7 @@ struct UsagePlanEditor: View {
     @State private var cycleDay = 1
     @State private var quotaGB = ""
     @State private var autoStop = false
+    @State private var validationError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -309,13 +327,21 @@ struct UsagePlanEditor: View {
                 TextField("每月套餐流量（GB）", text: $quotaGB, prompt: Text("留空或 0 表示不限"))
                 Toggle("流量用完时自动暂停代理", isOn: $autoStop).disabled(quotaValue <= 0)
             }
+            if let validationError {
+                Text(validationError).font(.caption).foregroundStyle(.red)
+            }
             Text("开始日填激活那天：例如 15 日激活，就是每月 15 日到下月 15 日为一期；没有该日期的月份按当月最后一天算。80% 和用完时会发系统通知。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("保存") {
-                    save(name.trimmingCharacters(in: .whitespaces), cycleDay, quotaValue, autoStop && quotaValue > 0)
+                    guard let quotaMB = parsedQuotaMB else {
+                        validationError = "套餐流量请输入 0 到 100000 之间的有效数字（GB）"
+                        return
+                    }
+                    validationError = nil
+                    save(name.trimmingCharacters(in: .whitespaces), cycleDay, quotaMB, autoStop && quotaMB > 0)
                     dismiss()
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             }
@@ -328,9 +354,15 @@ struct UsagePlanEditor: View {
             autoStop = card.plan.autoStop
         }
     }
-    private var quotaValue: Int64 {
-        let gb = Double(quotaGB.trimmingCharacters(in: .whitespaces)) ?? 0
+    /// Returns nil when non-empty input is non-numeric, negative, NaN/Inf, or > 100,000 GB.
+    private var parsedQuotaMB: Int64? {
+        let trimmed = quotaGB.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return 0 }
+        guard let gb = Double(trimmed), gb.isFinite, gb >= 0, gb <= 100_000 else { return nil }
         return gb > 0 ? Int64((gb * 1024).rounded()) : 0
+    }
+    private var quotaValue: Int64 {
+        parsedQuotaMB ?? 0
     }
     static func gbText(_ mb: Int64) -> String {
         mb % 1024 == 0 ? "\(mb / 1024)" : String(format: "%.2f", Double(mb) / 1024)

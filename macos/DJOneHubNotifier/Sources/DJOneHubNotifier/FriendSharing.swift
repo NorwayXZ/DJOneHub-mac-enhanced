@@ -33,7 +33,7 @@ struct ShareAccount: Codable, Identifiable, Equatable {
     }
 }
 
-struct ShareOverview: Decodable {
+struct ShareOverview: Decodable, Equatable {
     var accounts: [ShareAccount]
     var address: String
     var pageURL: String
@@ -85,11 +85,34 @@ private func trafficText(_ bytes: Int64) -> String {
 /// Dates from Go carry fractional seconds, which `.iso8601` does not read.
 private func parseDate(_ s: String?) -> Date? {
     guard let s, !s.isEmpty else { return nil }
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = f.date(from: s) { return d }
-    f.formatOptions = [.withInternetDateTime]
-    return f.date(from: s)
+    return RFC3339Date.parse(s)
+}
+
+private enum ShareDateFormat {
+    private static let lock = NSLock()
+    private static let ymd: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    static func parse(_ s: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ymd.date(from: s)
+    }
+
+    static func format(_ d: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return ymd.string(from: d)
+    }
+}
+
+private func generateFriendPassword(length: Int = 18) -> String {
+    let alphabet = Array("abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+    var rng = SystemRandomNumberGenerator()
+    return String((0..<length).map { _ in alphabet[Int.random(in: 0..<alphabet.count, using: &rng)] })
 }
 
 private struct ShareModuleRef: Identifiable {
@@ -99,15 +122,20 @@ private struct ShareModuleRef: Identifiable {
 }
 
 struct FriendSharePanel: View {
-    private let api = DJOneHubAPI(baseURL: URL(string: "http://127.0.0.1:7575/")!)
+    @EnvironmentObject private var proxy: ProxyCenter
+    private var api: DJOneHubAPI { DJOneHubAPI.shared }
     @State private var overview: ShareOverview?
     @State private var settings = ShareSettings(publicSOCKS: [:], publicPage: "")
-    @State private var modules: [ShareModuleRef] = []
     @State private var editing: ShareAccount?
     @State private var confirmReset: ShareAccount?
     @State private var confirmDelete: ShareAccount?
     @State private var copied: String?
     @State private var message: String?
+
+    private var modules: [ShareModuleRef] {
+        guard proxy.fleetMode else { return [] }
+        return proxy.modules.map { ShareModuleRef(id: $0.id, name: $0.name, port: $0.port) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -116,7 +144,7 @@ struct FriendSharePanel: View {
                 Text("每人单独的账号和流量上限").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    editing = ShareAccount(password: String(UUID().uuidString.prefix(8)).lowercased(), quotaBytes: Int64(10 * gigabyte))
+                    editing = ShareAccount(password: generateFriendPassword(), quotaBytes: Int64(10 * gigabyte))
                 } label: { Label("添加朋友", systemImage: "plus") }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
@@ -136,10 +164,11 @@ struct FriendSharePanel: View {
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.secondary.opacity(0.15)))
         .task {
+            guard !proxy.previewOnly, !DJOneHubAPI.reviewSafe else { return }
             if let s = try? await api.shareSettings() { settings = s }
             while !Task.isCancelled {
                 await reload()
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(15))
             }
         }
         .sheet(item: $editing) { account in
@@ -236,7 +265,13 @@ struct FriendSharePanel: View {
                     Task {
                         var clean = settings
                         clean.publicSOCKS = clean.publicSOCKS.filter { !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }
-                        if let saved = try? await api.saveShareSettings(clean) { settings = saved }
+                        do {
+                            settings = try await api.saveShareSettings(clean)
+                            message = nil
+                            Toast.shared.show("外网地址已保存", .success)
+                        } catch {
+                            message = "保存外网地址失败：" + error.localizedDescription
+                        }
                     }
                 }
                 .controlSize(.small)
@@ -264,20 +299,15 @@ struct FriendSharePanel: View {
         if !a.expires.isEmpty { lines.append("到期：\(a.expires)") }
         let page = settings.publicPage.isEmpty ? (overview?.pageURL ?? "") : settings.publicPage
         if !page.isEmpty {
-            let user = a.username.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? a.username
-            let pass = a.password.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? a.password
             lines.append("")
-            lines.append("查看剩余流量：\(page)?user=\(user)&pass=\(pass)")
+            lines.append("查看剩余流量：\(page)（使用上面的用户名和密码登录）")
         }
         return lines.joined(separator: "\n")
     }
 
     private func reload() async {
-        if let value = try? await api.shareAccounts() { overview = value }
-        if let mode = try? await api.moduleMode(), mode.enabled, let fleet = try? await api.fleetStatus() {
-            modules = fleet.modules.map { ShareModuleRef(id: $0.id, name: $0.name, port: $0.port) }
-        } else {
-            modules = []
+        if let value = try? await api.shareAccounts(), value != overview {
+            overview = value
         }
     }
 
@@ -307,9 +337,7 @@ private struct FriendAccountEditor: View {
         self.modules = modules
         self.save = save
         _quotaGB = State(initialValue: (Double(account.quotaBytes) / gigabyte * 100).rounded() / 100)
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        if let d = f.date(from: account.expires) {
+        if let d = ShareDateFormat.parse(account.expires) {
             _hasExpiry = State(initialValue: true)
             _expiry = State(initialValue: d)
         } else {
@@ -359,13 +387,16 @@ private struct FriendAccountEditor: View {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("保存") {
+                    guard quotaGB.isFinite && quotaGB >= 0 && quotaGB <= 100_000 else {
+                        error = "流量上限请输入 0 到 100000 之间的有效数字（GB）"
+                        return
+                    }
                     busy = true
+                    error = nil
                     var value = account
-                    value.quotaBytes = Int64(max(0, quotaGB) * gigabyte)
+                    value.quotaBytes = quotaGB > 0 ? Int64((quotaGB * gigabyte).rounded()) : 0
                     if hasExpiry {
-                        let f = DateFormatter()
-                        f.dateFormat = "yyyy-MM-dd"
-                        value.expires = f.string(from: expiry)
+                        value.expires = ShareDateFormat.format(expiry)
                     } else {
                         value.expires = ""
                     }

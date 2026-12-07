@@ -6,6 +6,7 @@ final class GPSMapPanel: NSObject {
     private let panel: NSPanel
     private let mapView = MKMapView()
     private let mapOverlay = NSVisualEffectView()
+    private let spinner = NSProgressIndicator()
     private let stateLabel = NSTextField(labelWithString: "正在搜索卫星")
     private let detailLabel = NSTextField(labelWithString: "GPS 校准完成后显示当前位置")
     private let satelliteValue = NSTextField(labelWithString: "正在查找")
@@ -14,6 +15,9 @@ final class GPSMapPanel: NSObject {
     private let signalBars = NSStackView()
     private var marker: MKPointAnnotation?
     private var barViews: [NSView] = []
+    private var lastCoordinate: CLLocationCoordinate2D?
+    private var isSearching = true
+    private var pendingRegionUpdate = false
 
     override init() {
         panel = NSPanel(
@@ -37,9 +41,22 @@ final class GPSMapPanel: NSObject {
     func show() {
         positionAtTopRight()
         panel.orderFrontRegardless()
+        if isSearching {
+            spinner.startAnimation(nil)
+        } else {
+            spinner.stopAnimation(nil)
+            if pendingRegionUpdate, let coord = lastCoordinate {
+                pendingRegionUpdate = false
+                mapView.setRegion(
+                    MKCoordinateRegion(center: coord, latitudinalMeters: 500, longitudinalMeters: 500),
+                    animated: false
+                )
+            }
+        }
     }
 
     func hide() {
+        spinner.stopAnimation(nil)
         panel.orderOut(nil)
     }
 
@@ -57,6 +74,15 @@ final class GPSMapPanel: NSObject {
         }
 
         let coordinate = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        let moved: Bool
+        if let previous = lastCoordinate {
+            moved = abs(previous.latitude - latitude) >= 0.00005 || abs(previous.longitude - longitude) >= 0.00005
+        } else {
+            moved = true
+        }
+        isSearching = false
+        spinner.stopAnimation(nil)
+
         let annotation = marker ?? MKPointAnnotation()
         annotation.coordinate = coordinate
         annotation.title = "DJOneHub GPS"
@@ -71,10 +97,18 @@ final class GPSMapPanel: NSObject {
         satelliteValue.stringValue = "\(fix.satellites) 颗卫星"
         accuracyValue.stringValue = "HDOP \(fix.hdop)"
         setSignalBars(active: signalStrength(for: fix))
-        mapView.setRegion(
-            MKCoordinateRegion(center: coordinate, latitudinalMeters: 500, longitudinalMeters: 500),
-            animated: true
-        )
+        if moved {
+            lastCoordinate = coordinate
+            if panel.isVisible {
+                pendingRegionUpdate = false
+                mapView.setRegion(
+                    MKCoordinateRegion(center: coordinate, latitudinalMeters: 500, longitudinalMeters: 500),
+                    animated: true
+                )
+            } else {
+                pendingRegionUpdate = true
+            }
+        }
     }
 
     private func buildContent() {
@@ -103,10 +137,9 @@ final class GPSMapPanel: NSObject {
         mapOverlay.wantsLayer = true
         mapOverlay.layer?.cornerRadius = 16
         mapOverlay.translatesAutoresizingMaskIntoConstraints = false
-        let spinner = NSProgressIndicator()
         spinner.style = .spinning
         spinner.controlSize = .small
-        spinner.startAnimation(nil)
+        spinner.isDisplayedWhenStopped = false
         let overlayLabel = NSTextField(labelWithString: "中国 · 校准中")
         overlayLabel.font = .systemFont(ofSize: 11, weight: .medium)
         let overlayStack = NSStackView(views: [spinner, overlayLabel])
@@ -186,6 +219,16 @@ final class GPSMapPanel: NSObject {
     }
 
     private func showSearchingState() {
+        let alreadySearching = isSearching && lastCoordinate == nil && marker == nil && !mapOverlay.isHidden
+        isSearching = true
+        lastCoordinate = nil
+        pendingRegionUpdate = false
+        if panel.isVisible {
+            spinner.startAnimation(nil)
+        } else {
+            spinner.stopAnimation(nil)
+        }
+        guard !alreadySearching else { return }
         if let marker {
             mapView.removeAnnotation(marker)
             self.marker = nil

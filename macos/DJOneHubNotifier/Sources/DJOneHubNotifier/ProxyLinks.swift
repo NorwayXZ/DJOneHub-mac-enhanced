@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct ProxyLink: Decodable, Identifiable {
+struct ProxyLink: Decodable, Identifiable, Equatable {
     var id: String
     var name: String
     var connected: Bool
@@ -39,7 +39,8 @@ extension DJOneHubAPI {
 /// 蜂窝代理 → 接入信息：每个模块的 SOCKS5 地址和换 IP 链接，复制后直接填进指纹浏览器。
 /// 多模块时每个模块一行，端口和链接各不相同。
 struct ProxyLinksPanel: View {
-    private let api = DJOneHubAPI(baseURL: URL(string: "http://127.0.0.1:7575/")!)
+    @EnvironmentObject private var proxy: ProxyCenter
+    private var api: DJOneHubAPI { DJOneHubAPI.shared }
     @State private var links: [ProxyLink] = []
     @State private var copied: String?
     @State private var share: LANShare?
@@ -88,10 +89,21 @@ struct ProxyLinksPanel: View {
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.secondary.opacity(0.15)))
         .task {
+            guard !proxy.previewOnly, !DJOneHubAPI.reviewSafe else { return }
             // Modules come and go in multi-module mode; keep the list current while visible.
             while !Task.isCancelled {
-                if let value = try? await api.proxyLinks() { links = value }
-                try? await Task.sleep(for: .seconds(10))
+                if let value = try? await api.proxyLinks(), value != links {
+                    links = value
+                }
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
+        .onChange(of: proxy.modules) { _ in
+            guard !proxy.previewOnly, !DJOneHubAPI.reviewSafe else { return }
+            Task {
+                if let value = try? await api.proxyLinks(), value != links {
+                    links = value
+                }
             }
         }
     }
@@ -120,6 +132,7 @@ struct ProxyLinksPanel: View {
             if let shareMessage { Text(shareMessage).font(.caption2).foregroundStyle(.orange) }
         }
         .task {
+            guard !proxy.previewOnly, !DJOneHubAPI.reviewSafe else { return }
             if let value = try? await api.lanShare() {
                 share = value
                 shareUser = value.username

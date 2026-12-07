@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-struct ProxyIPVisit: Decodable {
+struct ProxyIPVisit: Decodable, Equatable {
     var ip: String
     var firstSeen: String
     var lastSeen: String
@@ -20,8 +20,8 @@ struct ProxyIPVisit: Decodable {
 }
 
 /// Earlier uses of the current exit IP by any module, kept permanently on this Mac.
-struct IPRecord: Decodable {
-    struct Use: Decodable {
+struct IPRecord: Decodable, Equatable {
+    struct Use: Decodable, Equatable {
         var start: String
         var end: String
         var module: String? = nil
@@ -32,7 +32,7 @@ struct IPRecord: Decodable {
     var recent: [Use]? = nil
 }
 
-struct CellularProxyStatus: Decodable {
+struct CellularProxyStatus: Decodable, Equatable {
     var ipRecord: IPRecord? = nil
     var ipSource: String? = nil
     var history: [ProxyIPVisit]? = nil
@@ -76,7 +76,7 @@ struct CellularProxyStatus: Decodable {
     }
 }
 
-struct FleetModule: Decodable, Identifiable {
+struct FleetModule: Decodable, Identifiable, Equatable {
     var id: String
     var name: String
     var port: Int
@@ -93,7 +93,7 @@ struct FleetModule: Decodable, Identifiable {
         case needsConfirmation = "needs_confirmation"
     }
 }
-struct FleetSnapshot: Decodable { var modules: [FleetModule]; var error: String }
+struct FleetSnapshot: Decodable, Equatable { var modules: [FleetModule]; var error: String }
 struct ModuleModeStatus: Decodable {
     var enabled: Bool
     var switchAvailable: Bool
@@ -115,13 +115,13 @@ extension DJOneHubAPI {
     }
     func renameModule(_ id: String, name: String) async throws {
         struct Rename: Encodable { var name: String }
-        var request = URLRequest(url: baseURL.appending(path: "api/modules/\(id)"))
+        var request = makeRequest("api/modules/\(id)")
         request.httpMethod = "PATCH"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(Rename(name: name))
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw APIError.invalidResponse }
-        try Self.requireSuccess(response, data: data)
+        request.timeoutInterval = 10
+        let (data, http) = try await perform(request)
+        try Self.requireSuccess(http, data: data)
     }
     func proxyStatus() async throws -> CellularProxyStatus {
         try await get(path: "api/proxy")
@@ -137,7 +137,7 @@ extension DJOneHubAPI {
 
 @MainActor
 final class ProxyCenter: ObservableObject {
-    @Published var status: CellularProxyStatus? { didSet { onStatusChange?(summaryStatus) } }
+    @Published var status: CellularProxyStatus? { didSet { notifySummaryIfChanged() } }
     @Published var modules: [FleetModule] = []
     @Published var fleetMode = false
     @Published var selectedID: String? = UserDefaults.standard.string(forKey: "djonehub.selectedModule")
@@ -148,6 +148,9 @@ final class ProxyCenter: ObservableObject {
     var previewOnly = false
     var onStatusChange: ((CellularProxyStatus?) -> Void)?
     let api: DJOneHubAPI
+    private var modeCheckedOnce = false
+    private var lastModeCheck: Date = .distantPast
+    private var lastReportedSummary: CellularProxyStatus?
     init(api: DJOneHubAPI) { self.api = api }
     var busy: Bool { busyIDs.contains(selectedID ?? "legacy") }
     var selected: FleetModule? { modules.first { $0.id == selectedID } }
@@ -160,11 +163,23 @@ final class ProxyCenter: ObservableObject {
         summary.phase = modules.contains { $0.proxy?.phase == "reconnecting" } ? "reconnecting" : ""
         return summary
     }
+    private func notifySummaryIfChanged() {
+        let current = summaryStatus
+        if current != lastReportedSummary {
+            lastReportedSummary = current
+            onStatusChange?(current)
+        }
+    }
     private func emptyStatus(_ address: String) -> CellularProxyStatus {
         CellularProxyStatus(running: false, address: address, interface: "", publicIP: "", previousIP: "", phase: "", error: "", connections: 0, uploaded: 0, downloaded: 0)
     }
     private func applySelection() {
-        status = selected?.proxy ?? emptyStatus(selected?.address ?? "127.0.0.1:10909")
+        let next = selected?.proxy ?? emptyStatus(selected?.address ?? "127.0.0.1:10909")
+        if status != next {
+            status = next
+        } else {
+            notifySummaryIfChanged()
+        }
     }
     /// Changes when the pages should reload for another module.
     var scopeKey: String { fleetMode ? "module-" + (selectedID ?? "") : "single" }
@@ -172,54 +187,101 @@ final class ProxyCenter: ObservableObject {
         ModuleScope.current = fleetMode && !previewOnly ? selectedID : nil
     }
     func select(_ id: String) {
-        selectedID = id
+        if selectedID != id { selectedID = id }
         applyScope()
         if !previewOnly { UserDefaults.standard.set(id, forKey: "djonehub.selectedModule") }
-        error = selected?.error.isEmpty == false ? selected?.error : nil
+        let nextError = selected?.error.isEmpty == false ? selected?.error : nil
+        if error != nextError { error = nextError }
         applySelection()
     }
-    func refresh() async {
+    func refresh(forceModeCheck: Bool = true) async {
         guard !previewOnly else { return }
+        var attemptedProxyStatus = false
         do {
-            guard let mode = try? await api.moduleMode(), mode.enabled else {
-                fleetMode = false
+            let shouldCheckMode = forceModeCheck || !modeCheckedOnce || Date().timeIntervalSince(lastModeCheck) >= 15
+            if shouldCheckMode {
+                let mode = try await api.moduleMode()
+                modeCheckedOnce = true
+                lastModeCheck = Date()
+                if fleetMode != mode.enabled {
+                    fleetMode = mode.enabled
+                }
+            }
+            if !fleetMode {
                 applyScope()
-                modules = []
-                status = try await api.proxyStatus()
-                error = nil
+                if !modules.isEmpty { modules = [] }
+                attemptedProxyStatus = true
+                let next = try await api.proxyStatus()
+                if status != next { status = next }
+                if error != nil { error = nil }
                 return
             }
             let fleet = try await api.fleetStatus()
-            fleetMode = true
-            modules = fleet.modules
+            if !fleetMode { fleetMode = true }
+            if modules != fleet.modules { modules = fleet.modules }
             // Keep the choice while that module is plugged in; otherwise show a connected one.
             if selected?.connected != true, let connected = modules.first(where: { $0.connected }) ?? modules.first {
-                selectedID = connected.id
+                if selectedID != connected.id { selectedID = connected.id }
             }
             applyScope()
-            error = !fleet.error.isEmpty ? fleet.error : (selected?.error.isEmpty == false ? selected?.error : nil)
+            let nextError = !fleet.error.isEmpty ? fleet.error : (selected?.error.isEmpty == false ? selected?.error : nil)
+            if error != nextError { error = nextError }
             applySelection()
+            notifySummaryIfChanged()
         } catch {
-            if fleetMode { self.error = error.localizedDescription; modules = []; status = nil; return }
-            do { status = try await api.proxyStatus(); self.error = nil }
-            catch { self.error = error.localizedDescription; status = nil }
+            // Re-check module mode on next tick in case the daemon switched mode or restarted,
+            // but NEVER overwrite fleetMode = false on a transient error!
+            modeCheckedOnce = false
+            // Fallback to single-module proxyStatus ONLY for older daemons lacking /api/module-mode (404),
+            // and never immediately retry proxyStatus() after it already failed.
+            if !attemptedProxyStatus, !fleetMode, case APIError.http(404, _) = error {
+                do {
+                    let next = try await api.proxyStatus()
+                    if status != next { status = next }
+                    if self.error != nil { self.error = nil }
+                    return
+                } catch {
+                    let msg = error.localizedDescription
+                    if self.error != msg { self.error = msg }
+                    if status != nil { status = nil }
+                    return
+                }
+            }
+            let msg = error.localizedDescription
+            if self.error != msg { self.error = msg }
+            if fleetMode {
+                if !modules.isEmpty { modules = [] }
+            }
+            if status != nil { status = nil }
         }
     }
     func act(_ action: String, confirm: Bool = false, avoidHours: Int? = nil) async {
         guard !previewOnly else { return }
         let id = fleetMode ? selectedID : nil
         let key = id ?? "legacy"
-        // Stopping further segment attempts must work while the reconnect keeps the module busy.
-        guard action == "stop_reconnect" || !busyIDs.contains(key), !unavailable else { return }
-        busyIDs.insert(key)
+        // Stopping further segment/clean attempts must work while the reconnect keeps the module busy,
+        // and must NOT prematurely clear busyIDs or activeAction owned by the in-flight reconnect!
+        let isStopReconnect = action == "stop_reconnect"
+        guard isStopReconnect || !busyIDs.contains(key), !unavailable else { return }
         let title = Self.actionTitle(action)
-        activeAction = (title, Date())
+        if !isStopReconnect {
+            busyIDs.insert(key)
+            activeAction = (title, Date())
+        }
         Toast.shared.show(title + "…", .progress)
-        defer { busyIDs.remove(key); activeAction = nil }
+        defer {
+            if !isStopReconnect {
+                busyIDs.remove(key)
+                activeAction = nil
+            }
+        }
         do {
             let result = try await api.proxyAction(action, confirm: confirm, moduleID: id, avoidHours: avoidHours)
-            if id == selectedID || !fleetMode { status = result; error = nil }
-            await refresh()
+            if id == selectedID || !fleetMode {
+                if status != result { status = result }
+                if error != nil { error = nil }
+            }
+            await refresh(forceModeCheck: false)
             Toast.shared.show(Self.actionDone(action, status: status), status?.error.isEmpty == false ? .failure : .success)
         } catch {
             if id == selectedID || !fleetMode { self.error = error.localizedDescription }
@@ -325,7 +387,7 @@ struct ProxyDashboard: View {
                             Text(proxy.status?.publicIP.isEmpty == false ? proxy.status!.publicIP : "尚未检测")
                                 .font(.system(size: 26, weight: .medium, design: .monospaced)).textSelection(.enabled)
                             if let visit = proxy.status?.history?.last, visit.ip == proxy.status?.publicIP,
-                               let start = ISO8601DateFormatter().date(from: visit.firstSeen) {
+                               let start = RFC3339Date.parse(visit.firstSeen) {
                                 TimelineView(.periodic(from: .now, by: 30)) { context in
                                     Label("已使用 " + Self.usageText(from: start, to: visitEnd(visit, now: context.date))
                                           + " · 自 " + start.formatted(date: .abbreviated, time: .shortened) + " 起",
@@ -351,7 +413,7 @@ struct ProxyDashboard: View {
                                     .help("只支持 IPv6 的网站会从这个地址访问；其余网站仍走上面的 IPv4 出口")
                             }
                             if let source = proxy.status?.ipSource, !source.isEmpty { Text("检测来源：" + source).font(.caption2).foregroundStyle(.secondary) }
-                            if let checked = proxy.status?.checkedAt, let date = ISO8601DateFormatter().date(from: checked) {
+                            if let checked = proxy.status?.checkedAt, let date = RFC3339Date.parse(checked) {
                                 Text("检测时间：" + date.formatted(date: .abbreviated, time: .standard)).font(.caption2).foregroundStyle(.secondary)
                             }
                             if proxy.status?.locationError?.isEmpty == false { Text("归属地查询失败；IP 检测结果仍有效").font(.caption).foregroundStyle(.orange) }
@@ -539,11 +601,11 @@ struct ProxyDashboard: View {
         ip.split(separator: ".").prefix(3).joined(separator: ".")
     }
     private func historyTime(_ value: String) -> String {
-        ISO8601DateFormatter().date(from: value)?.formatted(date: .abbreviated, time: .shortened) ?? value
+        RFC3339Date.parse(value)?.formatted(date: .abbreviated, time: .shortened) ?? value
     }
     /// The current IP is still in use while the proxy runs; older visits end at their last successful check.
     private func visitEnd(_ visit: ProxyIPVisit, now: Date) -> Date {
-        let last = ISO8601DateFormatter().date(from: visit.lastSeen) ?? now
+        let last = RFC3339Date.parse(visit.lastSeen) ?? now
         let current = proxy.status?.running == true && visit.ip == proxy.status?.publicIP && proxy.status?.history?.last?.firstSeen == visit.firstSeen
         return current ? max(now, last) : last
     }
@@ -555,7 +617,7 @@ struct ProxyDashboard: View {
                 .help("本机所有模块的记录里，这个 IP 以前从没用过")
         } else {
             let uses = record.recent ?? []
-            let last = uses.first.flatMap { ISO8601DateFormatter().date(from: $0.start) }
+            let last = uses.first.flatMap { RFC3339Date.parse($0.start) }
             HStack(spacing: 6) {
                 Label("以前用过 \(record.uses) 次", systemImage: "clock.arrow.circlepath")
                     .font(.callout.weight(.semibold)).foregroundStyle(.orange)
@@ -563,7 +625,7 @@ struct ProxyDashboard: View {
                     Text("· 上次 " + Self.agoText(last) + "（" + last.formatted(date: .abbreviated, time: .shortened) + "）")
                         .font(.callout).foregroundStyle(.secondary)
                 }
-                if let first = record.first.flatMap({ ISO8601DateFormatter().date(from: $0) }), record.uses > 1 {
+                if let first = record.first.flatMap({ RFC3339Date.parse($0) }), record.uses > 1 {
                     Text("· 首次 " + first.formatted(date: .abbreviated, time: .omitted)).font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -572,11 +634,10 @@ struct ProxyDashboard: View {
         }
     }
     private func ipUseText(_ use: IPRecord.Use) -> String {
-        let iso = ISO8601DateFormatter()
         var text = use.start
-        if let start = iso.date(from: use.start) {
+        if let start = RFC3339Date.parse(use.start) {
             text = start.formatted(date: .abbreviated, time: .shortened)
-            if let end = iso.date(from: use.end) { text += "，用了 " + Self.usageText(from: start, to: end) }
+            if let end = RFC3339Date.parse(use.end) { text += "，用了 " + Self.usageText(from: start, to: end) }
         }
         let who = [use.module, use.card].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         return who.isEmpty ? text : text + "（" + who + "）"
@@ -616,6 +677,15 @@ struct ProxyDashboard: View {
         let currentIP = proxy.status?.publicIP ?? ""
         let previousVisits = visits.dropLast().filter { $0.ip == currentIP }.count
         let segmentCounts = Dictionary(visits.map { (Self.segment(of: $0.ip), 1) }, uniquingKeysWith: +)
+        // O(N) precomputation of indices whose IP appeared earlier (replaces O(N^2) prefix scan).
+        var seenIPs = Set<String>()
+        var repeatedOffsets = Set<Int>()
+        for (idx, visit) in visits.enumerated() {
+            if !seenIPs.insert(visit.ip).inserted {
+                repeatedOffsets.insert(idx)
+            }
+        }
+        let isRunning = proxy.status?.running == true
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("IP 使用历史", systemImage: "clock.arrow.circlepath").font(.headline)
@@ -637,18 +707,26 @@ struct ProxyDashboard: View {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(Array(visits.enumerated().reversed()), id: \.offset) { entry in
                             let visit = entry.element
+                            let isLatest = entry.offset == visits.count - 1
+                            let isActiveRow = isRunning && isLatest && visit.ip == currentIP
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(visit.ip).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                                    if entry.offset == visits.count - 1 { Text("最近").font(.caption).foregroundStyle(accent) }
+                                    if isLatest { Text("最近").font(.caption).foregroundStyle(accent) }
                                     Spacer()
-                                    if let start = ISO8601DateFormatter().date(from: visit.firstSeen) {
-                                        TimelineView(.periodic(from: .now, by: 30)) { context in
-                                            Text("用了 " + Self.usageText(from: start, to: visitEnd(visit, now: context.date)))
+                                    if let start = RFC3339Date.parse(visit.firstSeen) {
+                                        if isActiveRow {
+                                            TimelineView(.periodic(from: .now, by: 30)) { context in
+                                                Text("用了 " + Self.usageText(from: start, to: visitEnd(visit, now: context.date)))
+                                                    .font(.caption.weight(.medium)).foregroundStyle(accent)
+                                            }
+                                        } else {
+                                            let end = RFC3339Date.parse(visit.lastSeen) ?? start
+                                            Text("用了 " + Self.usageText(from: start, to: end))
                                                 .font(.caption.weight(.medium)).foregroundStyle(accent)
                                         }
                                     }
-                                    if visits.prefix(entry.offset).contains(where: { $0.ip == visit.ip }) {
+                                    if repeatedOffsets.contains(entry.offset) {
                                         Text("再次出现").font(.caption).foregroundStyle(.orange)
                                     }
                                 }
